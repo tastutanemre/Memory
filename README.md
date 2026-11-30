@@ -118,8 +118,8 @@ Standart tam metin arama motorları Türkçe sondan eklemeli kelimelerde başar�
 
 ### 3.4. `bootstrap` Bağlam Bütçesi ve Taban Pay Algoritması (`vault.py`)
 `memory_bootstrap` çağrıldığında ajanın bağlam penceresini şişirmeden en kritik bilgileri sırasıyla birleştirir:
-1. **Zorunlu Katman (Asla Kırpılmaz):** `Core.md` + proje etiketlerine (`tags`) göre filtrelenmiş `Kurallar.md` + `projects/<slug>/Kurallar.md`. Eşleşmeyen etiketli genel kurallar tam metin yerine tek satırlık bir bilgi notuna indirilir.
-2. **Garantili Devir Katmanı (`Açık konular` → `Son oturum`):** Oturum devri, arama ipucundan daha kritiktir. Zorunlu kurallar `budget_chars` (varsayılan `8000`) sınırını doldursa veya aşsa bile `Açık konular` ve `Son oturum` bölümlerinin her birine **en az 1.200 karakter kaynak içerik taban payı** garanti edilir ve bütçe aşımı varsa çıktıya açık bir uyarı notu düşülür.
+1. **Zorunlu Katman (Asla Kırpılmaz):** `Core.md` + proje/oturum etiketlerine ve `harness:<ad>` rol etiketlerine göre filtrelenmiş `Kurallar.md` + `projects/<slug>/Kurallar.md`. Proje kurallarındaki normal konu etiketleri yalnız `tags` açıkça verildiğinde filtrelenir (mevcut proje kuralları sessizce gizlenmez); `harness:<ad>` etiketli kurallar ise başka istemcilere otomatik gizlenir. Eşleşmeyen etiketli kurallar tam metin yerine tek satırlık bir bilgi notuna indirilir.
+2. **Garantili Devir Katmanı (`Açık konular` → `Son oturum`):** Oturum devri, arama ipucundan daha kritiktir. `Açık konular` bölümü üstte yer aldığında `Son oturum` kartlarındaki tekrarlanan `**Açık konular:**` blokları yalnızca bootstrap çıktısından elenir (diskteki `Son-Oturum.md` korunur). Zorunlu kurallar `budget_chars` (varsayılan `8000`) sınırını doldursa veya aşsa bile `Açık konular` ve `Son oturum` bölümlerinin her birine **en az 1.200 karakter kaynak içerik taban payı** garanti edilir ve bütçe aşımı varsa çıktıya açık bir uyarı notu düşülür.
 3. **Görev İpucu Katmanı (`İlgili notlar`):** `task_hint` verilmişse makbuzlar dışlanarak (`decision`, `rule`, `knowledge`, `note`, `overview`) en ilgili 4 not kalan bütçeye sığdığı ölçüde eklenir.
 
 ### 3.5. Çok Ajanlı `Acik-Konular.md` Sahipliği ve Serbest Metin Korunumu
@@ -308,7 +308,7 @@ Tüm araçlar kapsam doğrulaması için `cwd` (aktif çalışma alanı yolu) ve
 
 ### `memory_bootstrap`
 Oturum başında bağlamı yükler.
-- **Parametreler:** `cwd` *(zorunlu, `--vault-scope` hariç)*, `task_hint` *(string)*, `budget_chars` *(int, `500..50000`, varsayılan `8000`)*, `project` *(string)*.
+- **Parametreler:** `cwd` *(zorunlu, `--vault-scope` hariç)*, `task_hint` *(string)*, `tags` *(string listesi — proje kuralı konu etiketlerini filtrelemek için isteğe bağlı)*, `harness` *(string — `harness:*` kural filtresi için; sunucuda `--harness` yapılandırılmışsa sunucu kimliği önceliklidir)*, `budget_chars` *(int, `500..50000`, varsayılan `8000`)*, `project` *(string)*.
 - **Davranış:** Zorunlu kurallar asla kesilmez; `Açık konular` ve `Son oturum` bölümleri her biri en az `1200` karakter taban pay alır (bu nedenle zorunlu kurallar büyükse toplam metin `budget_chars` değerini ~`2400+` karakter aşabilir). Kayıtsız dizinde `status: unregistered_workspace` döner.
 
 ### `memory_search`

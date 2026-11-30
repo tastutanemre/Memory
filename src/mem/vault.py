@@ -721,12 +721,31 @@ def _expand_tag_set(tags: set[str], legacy_map: dict[str, str | None], exact_slu
     return expanded
 
 
-def _filter_global_rules(grules: str, root: Path, slug: str | None) -> str:
-    if slug is None:
+def _split_harness_tags(tags: set[str]) -> tuple[set[str], set[str]]:
+    """Etiket kumesini harness-* (rol/istemci) ve diger konu/proje etiketleri olarak ayirir."""
+    harness_tags = {t for t in tags if t.startswith("harness-") and len(t) > len("harness-")}
+    topic_tags = tags - harness_tags
+    return harness_tags, topic_tags
+
+
+def _norm_caller_harness(harness: str | None) -> str | None:
+    if not harness or not str(harness).strip():
+        return None
+    h = slugify(str(harness).strip(), 55)
+    if not h or h == "mcp":
+        return None
+    return f"harness-{h}"
+
+
+def _filter_global_rules(grules: str, root: Path, slug: str | None,
+                         harness: str | None = None, tags: list[str] | None = None) -> str:
+    if slug is None and not harness and tags is None:
         return grules
     all_projects = config.load_projects(root)
-    proj_info = next((p for p in all_projects if p.get("slug") == slug), None) or {}
-    raw_proj_tags = {slugify(t, 63) for t in (proj_info.get("tags") or []) if t} | {slug}
+    proj_info = next((p for p in all_projects if p.get("slug") == slug), None) or {} if slug else {}
+    raw_proj_tags = ({slugify(t, 63) for t in (proj_info.get("tags") or []) if t} | {slug}) if slug else set()
+    caller_tags = set(_normalize_tags(tags)) if tags is not None else set()
+    caller_h = _norm_caller_harness(harness)
     lines = grules.split("\n")
     parsed_rule_tags: list[set[str] | None] = []
     for ln in lines:
@@ -738,18 +757,22 @@ def _filter_global_rules(grules: str, root: Path, slug: str | None) -> str:
     legacy_map, exact_slugs = _build_legacy_tag_map(
         all_projects, [rt for rt in parsed_rule_tags if rt]
     )
-    proj_tags = _expand_tag_set(raw_proj_tags, legacy_map, exact_slugs)
+    proj_tags = _expand_tag_set(raw_proj_tags | caller_tags, legacy_map, exact_slugs)
     kept: list[str] = []
     hidden_rules = 0
     for ln, rtags_raw in zip(lines, parsed_rule_tags):
         pm = _POINTER_RE.match(ln)
         if pm:
-            if pm.group(1).strip() == slug:
+            if slug is None or pm.group(1).strip() == slug:
                 kept.append(ln)
             continue
         if rtags_raw is not None:
             rtags = _expand_tag_set(rtags_raw, legacy_map, exact_slugs)
-            if rtags and not (rtags & proj_tags):
+            htags, ttags = _split_harness_tags(rtags)
+            if htags and caller_h is not None and caller_h not in htags:
+                hidden_rules += 1
+                continue
+            if slug is not None and ttags and not (ttags & proj_tags):
                 hidden_rules += 1
                 continue
         kept.append(ln)
@@ -761,6 +784,81 @@ def _filter_global_rules(grules: str, root: Path, slug: str | None) -> str:
         )
         out = (out + "\n" + notice).strip() if out else notice
     return out
+
+
+def _filter_project_rules(prules: str, slug: str,
+                          harness: str | None = None, tags: list[str] | None = None) -> str:
+    """Proje kurallarini harness:* etiketi ve (acikca verilmisse) oturum tags listesiyle filtreler.
+
+    tags=None iken konu etiketleri (or. {tags: docker, qa}) sessizce gizlenmez; yalniz
+    harness:<ad> etiketli kurallar baska bir istemciye gizlenir.
+    """
+    caller_h = _norm_caller_harness(harness)
+    if caller_h is None and tags is None:
+        return prules
+    caller_tags = set(_normalize_tags(tags)) if tags is not None else None
+    lines = prules.split("\n")
+    kept: list[str] = []
+    hidden_rules = 0
+    for ln in lines:
+        rm = _RULE_LINE_RE.match(ln)
+        if rm and rm.group(1):
+            rtags = {slugify(x.strip(), 63) for x in rm.group(1).split(",") if x.strip()}
+            htags, ttags = _split_harness_tags(rtags)
+            if htags and caller_h is not None and caller_h not in htags:
+                hidden_rules += 1
+                continue
+            if caller_tags is not None and ttags and not (ttags & caller_tags):
+                hidden_rules += 1
+                continue
+        kept.append(ln)
+    out = "\n".join(kept).strip()
+    if hidden_rules > 0:
+        notice = (
+            f'- _({hidden_rules} etiketli proje kuralı bu bağlamla eşleşmediği için gizlendi; '
+            f'tamamı için `memory_read("projects/{slug}/Kurallar.md")`)_'
+        )
+        out = (out + "\n" + notice).strip() if out else notice
+    return out
+
+
+def _strip_session_open_threads(last: str) -> str:
+    """Bootstrap'ta ustte Acik-Konular bolumu zaten varken Son-Oturum kartlarindaki tekrarlanan
+    '**Açık konular:**' bloklarini yalniz cikti icin cikarir (diskteki dosyaya dokunmaz).
+    """
+    out: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    skipping_bullets = False
+    for ln in last.split("\n"):
+        stripped = ln.strip()
+        fm = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fm:
+            ch = fm.group(1)[0]
+            flen = len(fm.group(1))
+            if not in_fence:
+                in_fence, fence_char, fence_len = True, ch, flen
+                skipping_bullets = False
+            elif ch == fence_char and flen >= fence_len and stripped == ch * len(stripped):
+                in_fence = False
+            out.append(ln)
+            continue
+        if in_fence:
+            out.append(ln)
+            continue
+        if stripped.startswith("**Açık konular:**"):
+            skipping_bullets = True
+            # onceki bos satiri cift bosluk birakmamak icin koru/temizle
+            continue
+        if skipping_bullets:
+            if stripped.startswith("- ") or stripped.startswith("* "):
+                continue
+            skipping_bullets = False
+            if not stripped and out and not out[-1].strip():
+                continue
+        out.append(ln)
+    return "\n".join(out).strip()
 
 
 def _read_if_exists(root: Path, doc_id: str) -> str | None:
@@ -794,7 +892,8 @@ def _trim_tail(text: str, limit: int, min_keep: int | None = None) -> str:
 
 
 def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None = None,
-                      task_hint: str | None = None, budget_chars: int = 8000, reranker=None) -> dict:
+                      task_hint: str | None = None, budget_chars: int = 8000, reranker=None,
+                      harness: str | None = None, tags: list[str] | None = None) -> dict:
     root = Path(os.path.abspath(str(vault_root)))
     scope = resolve_scope(root, cwd=cwd, project=project)
     if scope["status"] != "ok":
@@ -805,8 +904,14 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
     try:
         store.sync_vault(conn, ctx.vault_root)
         core = _read_if_exists(root, "Core.md") or ""
-        grules = _filter_global_rules(_read_if_exists(root, "Kurallar.md") or "", root, slug)
-        prules = _read_if_exists(root, f"projects/{slug}/Kurallar.md") if slug else None
+        grules = _filter_global_rules(_read_if_exists(root, "Kurallar.md") or "", root, slug,
+                                      harness=harness, tags=tags)
+        raw_prules = _read_if_exists(root, f"projects/{slug}/Kurallar.md") if slug else None
+        prules = (
+            _filter_project_rules(raw_prules, slug, harness=harness, tags=tags)
+            if (slug and raw_prules is not None)
+            else raw_prules
+        )
         threads = _read_if_exists(root, f"projects/{slug}/Acik-Konular.md") if slug else None
         last = _read_if_exists(root, f"projects/{slug}/Son-Oturum.md") if slug else None
         sources = ["Core.md", "Kurallar.md"]
@@ -844,8 +949,9 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
     if threads is not None:
         handoff.append((f"## Açık konular ({slug})", threads))
         sources.append(f"projects/{slug}/Acik-Konular.md")
-    if last is not None and last.strip():
-        handoff.append((f"## Son oturum ({slug})", last))
+    last_display = _strip_session_open_threads(last) if (last is not None and threads is not None) else last
+    if last_display is not None and last_display.strip():
+        handoff.append((f"## Son oturum ({slug})", last_display))
         sources.append(f"projects/{slug}/Son-Oturum.md")
     for idx, (heading, content) in enumerate(handoff):
         remaining = budget_chars - len(text) - len(heading) - 4
@@ -870,7 +976,7 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
         "global_rules": grules,
         "project_rules": prules,
         "open_threads": threads,
-        "last_session": last,
+        "last_session": last_display,
         "relevant": relevant,
         "sources": sources,
         "text": text,
