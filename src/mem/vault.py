@@ -1523,7 +1523,9 @@ def _match_close_selector(items: list[_ThreadItem], sel: str) -> list[_ThreadIte
 
 def _plan_project_threads(sess: _Session, slug: str, proj_name: str, harness: str,
                           now: datetime, open_threads: list[str] | None, threads_c: list[str],
-                          close_c: list[str], mode: str) -> tuple[str, str, list[_ThreadItem], list[str]]:
+                          close_c: list[str], mode: str,
+                          add_c: list[str] | None = None,
+                          ) -> tuple[str, str, list[_ThreadItem], list[str], list[_ThreadItem]]:
     tid = f"projects/{slug}/Acik-Konular.md"
     old_ttext = sess.read(tid)
     tmeta, tb = parse_markdown(old_ttext)
@@ -1616,24 +1618,49 @@ def _plan_project_threads(sess: _Session, slug: str, proj_name: str, harness: st
         else:
             final_items = remaining
 
+    # add_threads: yalniz ekler; hicbir mevcut maddeyi (ayni harness'in paralel oturumlarininkiler dahil)
+    # kapatmaz. Ayni metin zaten aciksa (sahibi kim olursa olsun) tekrar eklenmez.
+    added_items: list[_ThreadItem] = []
+    if add_c:
+        open_keys = {fold_tr(it.text) for it in final_items}
+        used_ids = {it.id.lower() for it in final_items} | {it.id.lower() for it in closed_items}
+        for t in add_c:
+            if not t:
+                continue
+            ft = fold_tr(t)
+            if ft in open_keys:
+                continue
+            nid = _make_thread_id(harness, t, used_ids)
+            used_ids.add(nid.lower())
+            open_keys.add(ft)
+            item = _ThreadItem(id=nid, owner=harness, text=t)
+            final_items.append(item)
+            added_items.append(item)
+
     composed_body = _compose_threads_body(h1, freeform_rest, final_items)
     if composed_body.rstrip("\n") == tb.rstrip("\n"):
-        return old_ttext, old_ttext, closed_items, unmatched_close
+        return old_ttext, old_ttext, closed_items, unmatched_close, added_items
     _touch(tmeta, now)
     new_ttext = _meta_doc(tmeta, composed_body)
-    return old_ttext, new_ttext, closed_items, unmatched_close
+    return old_ttext, new_ttext, closed_items, unmatched_close, added_items
 
 
 def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[str] | None = None,
                    refs: list[str] | None = None, session_id: str | None = None,
                    harness: str = "mcp", state_dir=None,
                    close_threads: list[str] | None = None,
-                   threads_mode: str = "merge") -> dict:
+                   threads_mode: str = "merge",
+                   add_threads: list[str] | None = None) -> dict:
     if not (summary or "").strip():
         raise VaultError("summary boş olamaz.")
     mode = "merge" if threads_mode is None else threads_mode
     if mode not in ("merge", "replace"):
         raise VaultError(f"Geçersiz threads_mode: {threads_mode!r}")
+    if add_threads is not None and open_threads is not None:
+        raise VaultError("add_threads ile open_threads birlikte verilemez; yalnız eklemek için add_threads, "
+                         "kendi listesini baştan yazmak için open_threads kullanın.")
+    if add_threads is not None and mode == "replace":
+        raise VaultError("add_threads, threads_mode='replace' ile kullanılamaz.")
     root = Path(os.path.abspath(str(vault_root)))
     if cwd_or_project and config.get_project(root, str(cwd_or_project)) is not None:
         scope = resolve_scope(root, project=str(cwd_or_project))
@@ -1649,13 +1676,24 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
         raw_open = list(open_threads or [])
         raw_refs = list(refs or [])
         raw_close = list(close_threads or [])
-        vals, cats = _shield_all(sess, [summary] + raw_open + raw_refs + raw_close)
+        raw_add = list(add_threads or [])
+        vals, cats = _shield_all(sess, [summary] + raw_open + raw_refs + raw_close + raw_add)
         summary_c = vals[0].strip()
         n_thr = len(raw_open)
         n_ref = len(raw_refs)
         threads_c = [" ".join(t.split()) for t in vals[1 : 1 + n_thr] if " ".join(t.split())]
         refs_c = [" ".join(r.split()) for r in vals[1 + n_thr : 1 + n_thr + n_ref]]
-        close_c = [" ".join(c.split()) for c in vals[1 + n_thr + n_ref :]]
+        n_close = len(raw_close)
+        close_c = [" ".join(c.split()) for c in vals[1 + n_thr + n_ref : 1 + n_thr + n_ref + n_close]]
+        add_c: list[str] = []
+        seen_add: set[str] = set()
+        for a_raw in vals[1 + n_thr + n_ref + n_close :]:
+            a_txt = " ".join(a_raw.split())
+            if a_txt and fold_tr(a_txt) not in seen_add:
+                seen_add.add(fold_tr(a_txt))
+                add_c.append(a_txt)
+        # Makbuz ve oturum kartinda listelenen acik konular: tam liste (open_threads) ya da eklenenler.
+        listed_c = threads_c if open_threads is not None else add_c
         if session_id and str(session_id).strip():
             sid_full = slugify(session_id, len(str(session_id)) + 16)
             while sid_full.startswith(f"{harness}-"):
@@ -1675,10 +1713,10 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
 
         # Tum yazmalardan ONCE acik konu guncellemesini ve close_threads secicilerini dogrula.
         thread_plan = None
-        if slug and (open_threads is not None or close_threads is not None):
+        if slug and (open_threads is not None or close_threads is not None or add_threads is not None):
             thread_plan = _plan_project_threads(
                 sess, slug, scope["name"] or slug, harness, now,
-                open_threads, threads_c, close_c, mode,
+                open_threads, threads_c, close_c, mode, add_c,
             )
 
         month_dir = f"receipts/{now.strftime('%Y-%m')}"
@@ -1697,8 +1735,8 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
             proj_ref = "[[Core|genel]]"
         rbody = [f"# Makbuz — {tag}", "",
                  f"**Proje:** {proj_ref} · **Harness:** {harness} · **Oturum:** {tag}", "", summary_c]
-        if threads_c:
-            rbody += ["", "**Açık konular:**"] + [f"- {t}" for t in threads_c]
+        if listed_c:
+            rbody += ["", "**Açık konular:**"] + [f"- {t}" for t in listed_c]
         if refs_c:
             rbody += ["", "**Kaynaklar:** " + ", ".join(refs_c)]
         rmeta = {"title": f"Makbuz {tag}", "kind": "receipt", "project": slug, "status": "active",
@@ -1716,8 +1754,8 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
                 smeta, sbody = parse_markdown(sess.read(son_id))
                 header, cards = _split_cards(sbody)
                 card_lines = [f"## {now.strftime('%Y-%m-%d %H:%M')} · {tag}", "", _escape_heads(summary_c)]
-                if threads_c:
-                    card_lines += ["", "**Açık konular:**"] + [f"- {_escape_heads(t)}" for t in threads_c]
+                if listed_c:
+                    card_lines += ["", "**Açık konular:**"] + [f"- {_escape_heads(t)}" for t in listed_c]
                 if refs_c:
                     card_lines += ["", "**Kaynaklar:** " + ", ".join(refs_c)]
                 card = "\n".join(card_lines)
@@ -1744,12 +1782,14 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
                     sess.write(son_id, text, "session_card", {"session": tag, "archived": len(archived)})
 
                 if thread_plan is not None:
-                    old_ttext, new_ttext, closed_items, unmatched_close = thread_plan
+                    old_ttext, new_ttext, closed_items, unmatched_close, added_items = thread_plan
                     if closed_items:
                         archived.append(_archive_closed_threads(sess, slug, closed_items, tag, harness, now))
                     if new_ttext != old_ttext:
                         sess.write(f"projects/{slug}/Acik-Konular.md", new_ttext, "threads")
                     result["closed_threads"] = [it.id for it in closed_items]
+                    if add_threads is not None:
+                        result["added_threads"] = [it.id for it in added_items]
                     if unmatched_close:
                         result["unmatched_close"] = unmatched_close
                 result["archived"] = sorted(set(archived))

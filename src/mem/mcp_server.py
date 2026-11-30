@@ -84,7 +84,8 @@ TOOLS = [
     {
         "name": "memory_finish",
         "description": "Anlamlı iş bitince çağır: iş makbuzu yazar, Son-Oturum kartını ve (verilirse) açık konuları günceller.",
-        "inputSchema": _obj({"summary": _STR, "open_threads": _STR_LIST, "close_threads": _STR_LIST,
+        "inputSchema": _obj({"summary": _STR, "open_threads": _STR_LIST, "add_threads": _STR_LIST,
+                             "close_threads": _STR_LIST,
                              "threads_mode": {"type": "string", "enum": ["merge", "replace"]},
                              "refs": _STR_LIST, "session_id": _STR, "harness": _STR, **_SCOPE_PROPS},
                             ["summary"]),
@@ -108,7 +109,8 @@ PROMPTS = {
     "wrapup": {
         "description": "Oturumu kapat: makbuz ve devir kartı (memory_finish).",
         "arguments": [{"name": "summary", "description": "Kısa özet (opsiyonel)", "required": False}],
-        "text": "memory_finish ile bu oturumun özetini, açık kalan konuları (open_threads) ve kaynakları (refs) kaydet{summary}. "
+        "text": "memory_finish ile bu oturumun özetini, yeni açık konuları (add_threads), biten konuları (close_threads) "
+                "ve kaynakları (refs) kaydet{summary}. "
                 "Önemsiz ayrıntıları yazma. Aktif çalışma alanı yolunu cwd olarak gönder.",
     },
 }
@@ -233,7 +235,7 @@ class McpServer:
                     "rule", "summary"):
             if a.get(key) is not None and not isinstance(a[key], str):
                 raise ValueError(f"{key} string olmalı")
-        for key in ("sources", "tags", "open_threads", "close_threads", "refs"):
+        for key in ("sources", "tags", "open_threads", "add_threads", "close_threads", "refs"):
             _check_str_list(a, key)
         if name == "memory_decide":
             _check_str_list(a, "supersedes")
@@ -300,7 +302,8 @@ class McpServer:
             return _text(vault.finish_session(
                 vr, target, _req(a, "summary"), open_threads=a.get("open_threads"), refs=a.get("refs"),
                 session_id=a.get("session_id"), harness=effective_harness, state_dir=sd,
-                close_threads=a.get("close_threads"), threads_mode=a.get("threads_mode")))
+                close_threads=a.get("close_threads"), threads_mode=a.get("threads_mode"),
+                add_threads=a.get("add_threads")))
         raise KeyError(name)
 
     # --- JSON-RPC
