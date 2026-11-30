@@ -75,19 +75,27 @@ def search_vault(
     if not include_superseded:
         where.append("d.status != 'superseded'")
         where.append("d.doc_id NOT IN (SELECT older_doc_id FROM supersedes)")
-    if not include_archived or project:
-        # proje kapsaminda arsiv (tum projelerin kartlarini tasir) asla getirilmez
+    if not include_archived:
         where.append("d.status != 'archived'")
         where.append("d.doc_id NOT LIKE 'archive/%'")
     if project:
-        where.append("(d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))")
-        params.append(project)
+        if include_archived:
+            # Arsiv tum projelerin kartlarini tasir: proje kapsaminda yalniz o projenin isaretli
+            # bolumlerinden (pasaj duzeyinde proje) sonuc gelir; projesiz/genel arsiv bolumleri gelmez.
+            where.append(
+                "((d.doc_id NOT LIKE 'archive/%' AND (d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))) "
+                "OR (d.doc_id LIKE 'archive/%' AND p.project = ?))"
+            )
+            params.extend([project, project])
+        else:
+            where.append("(d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))")
+            params.append(project)
     if kinds:
         where.append("d.kind IN (%s)" % ",".join("?" for _ in kinds))
         params.extend(kinds)
     sql = (
         "SELECT p.doc_id, p.heading_path, p.body, bm25(passages_fts, 8.0, 4.0, 2.0, 1.5) AS rank, "
-        "d.title, d.kind, d.project, d.status, d.trust, d.updated_at "
+        "d.title, d.kind, COALESCE(p.project, d.project) AS project, d.status, d.trust, d.updated_at "
         "FROM passages_fts JOIN passages p ON p.passage_id = passages_fts.rowid "
         "JOIN documents d ON d.doc_id = p.doc_id "
         "WHERE " + " AND ".join(where) + " ORDER BY rank LIMIT ?"
