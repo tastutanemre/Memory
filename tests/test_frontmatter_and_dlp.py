@@ -82,6 +82,25 @@ class DlpUnitTests(IsolatedCase):
         self.assertFalse(dlp.valid_tckn("00000000000"))
         self.assertEqual(dlp.scan("zaman damgasi 12345678901 id", None), [])
 
+    def test_tckn_inside_hex_hash_is_not_pii(self):
+        # Gercek olay: makbuz event_hash'i (sha256) icindeki 11 rakam TCKN saglamasini gecip
+        # gece yedegini DLP ile durdurdu.
+        sha256 = "aad064447e" + TCKN + "ce2683bd64ff0e5bbc9105521d5bd66b59505687" + "abc"
+        self.assertEqual(len(sha256), 64)
+        self.assertEqual(dlp.scan(f"event_hash: {sha256}\n", None), [])
+        self.assertEqual(dlp.scan(f"receipts/2026-11/ab{TCKN}cde.md", None), [])  # 16 hex dosya adi
+        git_sha = "4f" + TCKN + "e8c354c0a83e249deadbeef1"
+        self.assertEqual(dlp.scan(f"commit {git_sha}", None), [])
+
+    def test_tckn_still_detected_next_to_short_words(self):
+        for s in (TCKN, f"TCKN: {TCKN}", f"TC{TCKN}", f"abc{TCKN}", f"{TCKN}abc", f"no={TCKN};",
+                  f"x-{TCKN}-y", "0" * 20 + "_" + TCKN):
+            with self.subTest(s=s):
+                cats = {f["category"] for f in dlp.scan(s, None)}
+                self.assertIn("pii_tr", cats)
+        # yalniz rakamlardan olusan uzun dizi zaten 11 haneli eslesme vermez (komsu rakam kurali)
+        self.assertEqual(dlp.scan("1" + TCKN + "2", None), [])
+
     def test_categories_detected(self):
         samples = {
             "api_token": [AWS, "ghp_" + "a" * 36, "sk-" + "b" * 30, "AIza" + "c" * 35, "xoxb-1234567890-abcdef"],

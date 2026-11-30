@@ -118,6 +118,27 @@ _GENERIC = re.compile(
 )
 _IBAN = re.compile(r"\bTR\d{2}\s?(?:\d{4}\s?){5}\d{2}\b")
 _TCKN = re.compile(r"(?<!\d)[1-9]\d{10}(?!\d)")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+# sha256/sha1/git SHA gibi hex ozetleri en az bu kadar uzundur; TCKN'nin icinde gectigi daha kisa
+# alfasayisal kelimeler (ör. "TC10000000146") hala yakalanir.
+_HEX_HASH_MIN_LEN = 16
+
+
+def _inside_hex_hash(text: str, start: int, end: int) -> bool:
+    """Eslesme, harf iceren en az 16 karakterlik kesintisiz bir hex dizisinin (hash) parcasi mi?
+
+    Makbuz event_hash'leri ve git SHA'lari icindeki 11 rakamlik diziler tesadufen TCKN saglamasini
+    gecebilir; bunlar kisisel veri degildir.
+    """
+    s = start
+    while s > 0 and text[s - 1] in _HEX_CHARS:
+        s -= 1
+    e = end
+    while e < len(text) and text[e] in _HEX_CHARS:
+        e += 1
+    if e - s < _HEX_HASH_MIN_LEN:
+        return False
+    return any(c.isalpha() for c in text[s:e])
 
 _COMPILED_STATIC: list[tuple[str, re.Pattern]] = []
 for _p in _API_TOKEN_PATTERNS:
@@ -326,7 +347,7 @@ def scan(text: str, vault_root=None) -> list[dict]:
         if valid_tr_iban(m.group(0)):
             add("pii_tr", m)
     for m in _TCKN.finditer(text):
-        if valid_tckn(m.group(0)):
+        if valid_tckn(m.group(0)) and not _inside_hex_hash(text, m.start(), m.end()):
             add("pii_tr", m)
     for cat, pat in load_custom_patterns(vault_root):
         for m in pat.finditer(text):
