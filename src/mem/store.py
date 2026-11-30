@@ -14,7 +14,7 @@ from pathlib import Path
 from .frontmatter import parse_markdown
 from .turkish import index_tokens
 
-SCHEMA_USER_VERSION = 1
+SCHEMA_USER_VERSION = 2
 PASSAGE_TARGET = 900
 _SKIP_DIRS = {".obsidian", ".git", "node_modules"}
 
@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS passages (
     title TEXT NOT NULL DEFAULT '',
     heading_path TEXT NOT NULL,
     body TEXT NOT NULL,
-    shadow_terms TEXT NOT NULL
+    shadow_terms TEXT NOT NULL,
+    project TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_passages_doc ON passages(doc_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING fts5(
@@ -102,8 +103,31 @@ def connect(state_dir) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=10000")
     if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
         conn.executescript(_SCHEMA)
+        _migrate(conn)
         conn.execute(f"PRAGMA user_version={SCHEMA_USER_VERSION}")
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """v1 -> v2: pasaj duzeyinde proje sutunu. Arsiv belgeleri bir sonraki sync'te yeniden indekslenir."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(passages)")}
+    if "project" in cols:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(passages)")}
+        if "project" not in cols:
+            conn.execute("ALTER TABLE passages ADD COLUMN project TEXT")
+            conn.execute(
+                "UPDATE passages SET project = (SELECT d.project FROM documents d WHERE d.doc_id = passages.doc_id)"
+            )
+            # (mtime_ns, size) eslesmesini bozarak arsivin bolum bazli proje etiketleriyle yeniden indekslenmesini zorla
+            conn.execute("UPDATE documents SET mtime_ns = -1 WHERE doc_id LIKE 'archive/%'")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
 
 
 @contextmanager
@@ -248,6 +272,56 @@ def split_passages(body: str, title: str = "") -> list[tuple[str, str]]:
     return passages
 
 
+# Arsiv (archive/YYYY-MM.md) tum projelerin kartlarini tasir; her blogun basindaki isaret sahibini soyler:
+#   <!-- proje: <slug> -->, <!-- proje: <slug> · kapanan-konular -->, <!-- kurallar: projects/<slug>/Kurallar.md -->
+_ARCHIVE_MARK_RE = re.compile(r"^<!--\s*(proje|kurallar):\s*(.*?)\s*-->\s*$")
+_MARK_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}")
+_RULES_PATH_RE = re.compile(r"^projects/([a-z0-9][a-z0-9-]{0,62})/Kurallar\.md$")
+
+
+def _marker_project(kind: str, value: str) -> str | None:
+    if kind == "proje":
+        m = _MARK_SLUG_RE.match(value)
+        return m.group(0) if m else None
+    m = _RULES_PATH_RE.match(value.replace("\\", "/"))
+    return m.group(1) if m else None  # genel Kurallar.md -> projesiz
+
+
+def archive_passages(body: str, title: str = "") -> list[tuple[str, str, str | None]]:
+    """Arsiv govdesini isaretlerden bolup [(heading_path, text, project)] dondurur.
+
+    Isaretten once gelen veya taninmayan isaretli metin projesiz (None) kalir; proje kapsamli
+    arama bu pasajlari hicbir projeye gostermez.
+    """
+    segments: list[tuple[str | None, list[str]]] = [(None, [])]
+    in_fence = False
+    for ln in body.split("\n"):
+        if _FENCE_RE.match(ln):
+            in_fence = not in_fence
+        m = None if in_fence else _ARCHIVE_MARK_RE.match(ln)
+        if m:
+            segments.append((_marker_project(m.group(1), m.group(2)), []))
+            continue
+        segments[-1][1].append(ln)
+    out: list[tuple[str, str, str | None]] = []
+    for proj, lines in segments:
+        text = "\n".join(lines)
+        if not text.strip():
+            continue
+        for heading, ptext in split_passages(text, title):
+            if ptext.strip():
+                out.append((heading, ptext, proj))
+    if not out:
+        out.append((title, title or "", None))
+    return out
+
+
+def doc_passages(doc_id: str, body: str, title: str, project: str | None) -> list[tuple[str, str, str | None]]:
+    if doc_id.startswith("archive/"):
+        return archive_passages(body, title)
+    return [(h, t, project) for h, t in split_passages(body, title)]
+
+
 # ---------------------------------------------------------------- baglantilar
 
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
@@ -343,11 +417,12 @@ def _index_doc(conn, doc_id: str, data: bytes, st) -> tuple[list[str], list[str]
         (doc_id, title, kind, project, status, trust, st.st_mtime_ns, st.st_size, sha,
          created, updated, json.dumps(meta, ensure_ascii=False, default=str)),
     )
-    for ord_, (heading, ptext) in enumerate(split_passages(body, title)):
+    for ord_, (heading, ptext, pproj) in enumerate(doc_passages(doc_id, body, title, project)):
         shadow = index_tokens(f"{title} {heading} {ptext}")
         conn.execute(
-            "INSERT INTO passages(doc_id, ord, title, heading_path, body, shadow_terms) VALUES (?,?,?,?,?,?)",
-            (doc_id, ord_, title, heading, ptext, shadow),
+            "INSERT INTO passages(doc_id, ord, title, heading_path, body, shadow_terms, project) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (doc_id, ord_, title, heading, ptext, shadow, pproj),
         )
     return extract_links(body), [norm_link_target(s) for s in _as_list(meta.get("supersedes"))]
 
