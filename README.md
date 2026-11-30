@@ -129,6 +129,7 @@ Gerçek projelerde `Acik-Konular.md` hem insan/mimari notlarını (alt başlıkl
 - **Güvenli Birleştirme (`merge`) ve Çapraz Kapatma (`close_threads`):**
   - Varsayılan `threads_mode='merge'` modunda `claude` ajanı `open_threads=["Yeni iş"]` gönderdiğinde yalnızca `h:claude` maddeleri güncellenir (listeden düşen eski `h:claude` maddeleri kayıpsız olarak `archive/YYYY-MM.md`'ye taşınır); `h:antigravity`, `h:codex` ve `h:legacy` maddelerine **dokunulmaz**.
   - Bir ajanın açtığı işi başka bir ajan tamamladığında `close_threads=["t:a1b2c3"]` (veya maddenin tam metni) ile maddeyi kapatıp arşive taşıyabilir.
+  - **Yalnız ekleme (`add_threads`, önerilen):** `add_threads=["Yeni iş"]` hiçbir mevcut maddeyi kapatmadan yeni madde ekler (aynı metin zaten açıksa tekrar eklemez) ve yanıtta `added_threads` kimliklerini döner. Aynı aracın paralel pencereleri bu yolla birbirinin maddesini ezmez; biten iş `close_threads` ile kapatılır. `open_threads` veya `threads_mode='replace'` ile birlikte verilemez (`VaultError`).
   - Değişiklik olmayan çağrılarda dosya yeniden yazılmaz; gereksiz yedek ve Git farkı oluşmaz.
 
 ### 3.6. Eşzamanlılık, Atomik Yazma ve Kurtarılabilirlik (`lock.py`)
@@ -339,7 +340,7 @@ Mevcut bir notu `sha256` iyimser kilidiyle cerrahi olarak günceller.
 
 ### `memory_finish`
 Anlamlı bir iş tamamlandığında oturum makbuzu (`receipts/YYYY-MM/<hash>.md`), `Son-Oturum.md` devir kartı (son 3–5 kart aktif tutulur, eskiler `archive/YYYY-MM.md`'ye kayar) ve `Acik-Konular.md` güncellemesini tek yazar kilidi (`VaultLock`) altında, her dosya için ayrı atomik yazımla (`fsync` + `os.replace`) yürütür.
-- **Parametreler:** `summary` *(zorunlu)*, `cwd`, `open_threads` *(string listesi)*, `close_threads` *(string listesi — `t:<id>` veya tam metin)*, `threads_mode` *(`'merge'` varsayılan | `'replace'`)*, `refs` *(string listesi)*, `session_id` *(string)*, `harness` *(string — sunucuda `--harness` yapılandırılmışsa sunucu kimliği her zaman önceliklidir)*.
+- **Parametreler:** `summary` *(zorunlu)*, `cwd`, `add_threads` *(string listesi — yalnız ekler; önerilen)*, `open_threads` *(string listesi — kendi listesini baştan yazar)*, `close_threads` *(string listesi — `t:<id>` veya tam metin)*, `threads_mode` *(`'merge'` varsayılan | `'replace'`)*, `refs` *(string listesi)*, `session_id` *(string)*, `harness` *(string — sunucuda `--harness` yapılandırılmışsa sunucu kimliği her zaman önceliklidir)*.
 - **Atomik Ön Doğrulama:** `close_threads` içinde belirsiz (birden fazla maddeyle eşleşen) bir seçici varsa hiçbir makbuz, oturum kartı veya arşiv yazılmadan önce `VaultError` döner.
 
 ### Hazır MCP Prompt'ları
@@ -511,7 +512,7 @@ gh repo create kullanici/mem-vault-private --private --source . --remote origin 
 ## 12. Bilinen Sınırlar ve Sorun Giderme (SSS)
 
 ### Bilinen Mimari Sınırlar
-- **Aynı `harness` Altında Eşzamanlı İki Pencere:** `Acik-Konular.md` sahipliği istemci türü (`claude`, `antigravity`, `codex`, `devin`) düzeyindedir. Farklı araçlar birbirinin maddesini asla ezmez; ancak **aynı projede, aynı anda iki ayrı `claude` penceresi** paralel çalışıp ikisi de `open_threads` gönderirse aynı `h:claude` sahipliğini paylaştıkları için son biten pencere diğerinin listesinde olmayan `h:claude` maddesini arşive kaldırabilir.
+- **Aynı `harness` Altında Eşzamanlı İki Pencere:** `Acik-Konular.md` sahipliği istemci türü (`claude`, `antigravity`, `codex`, `devin`) düzeyindedir. Farklı araçlar birbirinin maddesini asla ezmez; ancak **aynı projede, aynı anda iki ayrı `claude` penceresi** paralel çalışıp ikisi de `open_threads` gönderirse aynı `h:claude` sahipliğini paylaştıkları için son biten pencere diğerinin listesinde olmayan `h:claude` maddesini arşive kaldırabilir. Bunu önlemek için `open_threads` yerine `add_threads` + `close_threads` kullanın (CLI: `--add-thread`, `--close-thread`).
 - **`session_id` Uzunluğu:** Tekrarlanan `<harness>-` önekleri temizlendikten sonra `session_id` en fazla **24 karaktere** kırpılır; aynı proje ve araç altındaki farklı oturumların ilk 24 karakter içinde benzersiz olması gerekir.
 - **`bootstrap` Bütçe Esnemesi:** Zorunlu kurallar kesilmediği ve `Açık konular` + `Son oturum` bölümlerine 1.200'er karakter taban pay korunduğu için zorunlu kurallar büyüdüğünde çıktı `budget_chars` değerini ~`2.400+` karakter aşabilir.
 

@@ -26,7 +26,7 @@ RULE_BLOCK = f"""{BLOCK_START}
 - Her `memory_*` çağrısında aktif çalışma alanı yolunu `cwd` parametresiyle gönder (sunucu IDE'nin başlattığı dizinde çalışır, repo dizininde değil).
 - Mimari/ürün kararı verildiğinde `memory_decide` ile kaydet; eski bir kararın yerine geçiyorsa `supersedes` ver (`duplicate_warning` veya `advisor_warning` dönerse kullanıcı onayı olmadan `force=true` kullanma).
 - Kullanıcı seni düzelttiğinde kalıcı kuralı `memory_rule` ile kaydet.
-- Anlamlı bir iş bitince `memory_finish` ile özet, açık konular (`open_threads` yalnız bu istemciye ait açık konuları günceller; başka ajanların tamamladığı maddeleri `close_threads` ile kimlik `t:...` veya tam metin vererek kapat) ve kaynakları yaz.
+- Anlamlı bir iş bitince `memory_finish` ile özet, açık konular ve kaynakları yaz. Yeni açık konuyu `add_threads` ile ekle (başka oturumların maddelerini kapatmaz); biten maddeyi `close_threads` ile kimlik `t:...` veya tam metin vererek kapat. `open_threads` bu istemcinin tüm açık konu listesini baştan yazar; aynı istemcinin paralel oturumları varsa kullanma.
 - `memory_bootstrap` `status: unregistered_workspace` dönerse bu repo hafıza beyaz listesinde değildir:
   hafızaya HİÇBİR ŞEY yazma ve hafızadan hiçbir bilgi aktarma.
 - Parola, token, anahtar, bağlantı dizesi ve kişisel veriyi hafızaya asla yazma.

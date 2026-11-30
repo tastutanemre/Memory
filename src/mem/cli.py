@@ -177,8 +177,11 @@ def cmd_finish(args) -> int:
     target = scope["project"] or str(root)
     res = vault.finish_session(root, target, args.summary, open_threads=args.thread, refs=args.ref,
                                session_id=args.session, harness=args.harness, state_dir=sd,
-                               close_threads=args.close_thread, threads_mode=args.threads_mode)
+                               close_threads=args.close_thread, threads_mode=args.threads_mode,
+                               add_threads=args.add_thread)
     _out(args, res, f"Makbuz: {res['receipt']}\nOturum: {res['session_tag']}"
+                    + (f"\nEklenen konular: {', '.join('t:' + t for t in res['added_threads'])}"
+                       if res.get("added_threads") else "")
                     + (f"\nArşive taşındı: {', '.join(res['archived'])}" if res["archived"] else "")
                     + (f"\nKapatılamayan (eşleşmedi): {', '.join(res['unmatched_close'])}"
                        if res.get("unmatched_close") else ""))
@@ -672,6 +675,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("finish", parents=[common, scoped], help="oturumu bitir (makbuz + devir kartı)")
     s.add_argument("--summary", required=True)
     s.add_argument("--thread", action="append", help="açık konu (tekrarlanabilir)")
+    s.add_argument("--add-thread", action="append",
+                   help="yalnız ekle: mevcut açık konuları kapatmadan yeni konu ekler (tekrarlanabilir)")
     s.add_argument("--close-thread", action="append", help="kapatılacak açık konu kimliği veya tam metni")
     s.add_argument("--threads-mode", choices=("merge", "replace"), default="merge",
                    help="açık konular güncelleme modu (varsayılan: merge)")
