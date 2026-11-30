@@ -164,7 +164,8 @@ def cmd_bootstrap(args) -> int:
         return _unregistered(args, scope)
     reranker, _advisor = _advisor_hooks(args, root, sd)
     res = vault.bootstrap_context(root, sd, project=scope["project"], task_hint=args.task,
-                                  budget_chars=args.budget, reranker=reranker)
+                                  budget_chars=args.budget, reranker=reranker,
+                                  harness=args.harness, tags=args.tag)
     _out(args, res, res["text"])
     return EXIT_OK
 
@@ -670,6 +671,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("bootstrap", parents=[common, scoped, advisor_opt], help="oturum bağlamı")
     s.add_argument("--task", help="görev ipucu")
     s.add_argument("--budget", type=int, default=8000)
+    s.add_argument("--harness", help="istemci/rol kimliği (harness:* kural filtresi için)")
+    s.add_argument("--tag", action="append", help="oturum etiketi (proje kuralı etiket filtresi için, tekrarlanabilir)")
     s.set_defaults(func=cmd_bootstrap)
 
     s = sub.add_parser("finish", parents=[common, scoped], help="oturumu bitir (makbuz + devir kartı)")

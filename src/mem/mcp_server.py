@@ -37,6 +37,7 @@ TOOLS = [
                        "kurallar budget_chars sınırını doldurduğunda veya aştığında toplam çıktı budget_chars değerini ~2400+ karakter aşabilir. "
                        "Çalışma alanı beyaz listede değilse status=unregistered_workspace döner; o durumda hafızaya hiçbir şey yazma.",
         "inputSchema": _obj({**_SCOPE_PROPS, "task_hint": _STR,
+                             "tags": _STR_LIST, "harness": _STR,
                              "budget_chars": {
                                  "type": "integer", "minimum": 500, "maximum": 50000,
                                  "description": "Hedef karakter bütçesi (varsayılan 8000). Zorunlu kurallar kesilmez ve açık konular + son oturum için 1200'er karakterlik taban pay korunduğundan toplam çıktı bu sınırı ~2400+ karakter aşabilir.",
@@ -256,9 +257,11 @@ class McpServer:
                 self._bootstrapped_cwd = a["cwd"] if scope["status"] == "ok" else None
             if scope["status"] != "ok":
                 return self._refuse(scope)
+            effective_harness = configured_harness or a.get("harness")
             res = vault.bootstrap_context(vr, sd, project=scope["project"], task_hint=a.get("task_hint"),
                                           budget_chars=int(a.get("budget_chars") or 8000),
-                                          reranker=self.reranker)
+                                          reranker=self.reranker,
+                                          harness=effective_harness, tags=a.get("tags"))
             return _text(res["text"])
         shared = name == "memory_decide" and (a.get("shared") is True or a.get("project") == "shared")
         scope = self._scope({**a, "project": None if shared else a.get("project")})
