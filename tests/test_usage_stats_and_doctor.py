@@ -177,6 +177,48 @@ class UsageStatsAndDoctorTests(IsolatedCase):
         self.assertEqual(by_name["Kullanım sayacı (30 gün)"]["level"], "PASS")
         self.assertIn("silme gerekçesi değildir", by_name["Kullanım sayacı (30 gün)"]["detail"])
 
+    def test_doctor_compactable_matches_compact_dry_run(self) -> None:
+        r1 = vault.finish_session(self.root, self.repo, "Eski oturum 1.", session_id="old1", state_dir=self.state)
+        r2 = vault.finish_session(self.root, self.repo, "Eski oturum 2.", session_id="old2", state_dir=self.state)
+        old_iso = (datetime.now() - timedelta(days=20)).isoformat(timespec="seconds")
+        fresh_iso = datetime.now().isoformat(timespec="seconds")
+        for r in (r1, r2):
+            p = self.root / r["receipt"]
+            lines = []
+            for ln in p.read_text(encoding="utf-8").splitlines():
+                if ln.startswith("created_at:"):
+                    lines.append(f'created_at: "{old_iso}"')
+                elif ln.startswith("updated_at:"):
+                    lines.append(f'updated_at: "{fresh_iso}"')
+                else:
+                    lines.append(ln)
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        vault.sync_index(self.root, self.state)
+
+        dry = vault.compact_receipts(self.root, older_than_days=14, dry_run=True, state_dir=self.state)
+        health = vault.usage_health_summary(self.root, self.state, compact_days=14)
+        self.assertEqual(dry["compacted"], 2)
+        self.assertEqual(health["compactable_receipts"], dry["compacted"])
+
+    def test_bootstrap_budget_skipped_relevant_not_counted(self) -> None:
+        d = vault.record_decision(
+            self.root, "svc", "Redis TTL 300s", "Önbellek TTL 300 saniye olsun.",
+            state_dir=self.state,
+        )
+        # Kucuk butcede ilgili notlar atlanir; gorunmeyen not sayaca yazilmamali
+        boot = vault.bootstrap_context(
+            self.root, self.state, cwd=self.repo, task_hint="Redis TTL", budget_chars=500,
+        )
+        self.assertIn("bütçe nedeniyle atlandı", boot["text"])
+        self.assertNotIn(d["path"], boot["text"])
+
+        conn = store.connect(self.state)
+        try:
+            row = conn.execute("SELECT * FROM doc_usage WHERE doc_id = ?", (d["path"],)).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNone(row)
+
 
 if __name__ == "__main__":
     unittest.main()
