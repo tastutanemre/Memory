@@ -192,9 +192,12 @@ def cmd_miss(args) -> int:
 
 def cmd_eval(args) -> int:
     root, sd = _vault_ctx(args)
+    scope = _scope_or_exit(args, root)
+    if scope["status"] != "ok":
+        return _unregistered(args, scope)
     reranker, _advisor = _advisor_hooks(args, root, sd)
     res = vault.eval_search_misses(
-        root, project=args.project, holdout_path=args.holdout,
+        root, project=scope["project"], holdout_path=args.holdout,
         limit=args.limit, state_dir=sd, reranker=reranker,
     )
     m = res["misses"]
@@ -823,9 +826,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--list", action="store_true", help="kayıtlı kaçan aramaları listele")
     s.set_defaults(func=cmd_miss)
 
-    s = sub.add_parser("eval", parents=[common, advisor_opt],
+    s = sub.add_parser("eval", parents=[common, scoped, advisor_opt],
                        help="kayıtlı kaçan aramaları ve (verilirse) holdout soru setini ölç")
-    s.add_argument("--project", help="yalnız belirtilen proje slug'ı için ölç")
     s.add_argument("--holdout", help="daha önce görülmemiş ayrı holdout/taban JSON soru seti yolu")
     s.add_argument("--limit", type=int, default=10, help="arama derinliği (varsayılan: 10)")
     s.set_defaults(func=cmd_eval)

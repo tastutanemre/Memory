@@ -2410,7 +2410,7 @@ def _load_holdout_cases(path: Path, project: str | None = None) -> list[dict]:
         exp = str(c.get("expected") or "").strip()
         if not q or not exp:
             continue
-        proj = c.get("project")
+        proj = c.get("project") or project
         if project and proj != project:
             continue
         out.append({"project": proj, "query": q, "expected": _check_note_path(exp), "kind": c.get("kind")})

@@ -201,6 +201,41 @@ class SearchMissAndEvalTests(IsolatedCase):
         self.assertEqual(lines[1], '{"yorum": "elle eklendi"}')
         self.assertEqual(json.loads(lines[2])["query"], "önbellek ne zaman bayatlar")
 
+    def test_cli_eval_scopes_by_cwd_and_holdout_inherits_active_project(self) -> None:
+        d_a = vault.record_decision(
+            self.root, "alpha", "Alpha Önbellek", "Redis TTL 300s.", state_dir=self.state,
+        )
+        d_b = vault.record_decision(
+            self.root, "beta", "Beta Kuyruk", "RabbitMQ kullanılır.", state_dir=self.state,
+        )
+        vault.record_search_miss(self.root, self.repo_a, "alpha kacan", d_a["path"], state_dir=self.state)
+        vault.record_search_miss(self.root, self.repo_b, "beta kacan", d_b["path"], state_dir=self.state)
+
+        # Proje etiketi olmayan holdout satiri etkin proje kapsamini devralmali
+        holdout = self.root.parent / "holdout_noproj.json"
+        holdout.write_text(
+            json.dumps([
+                {"query": "Redis TTL", "expected": d_a["path"]},
+                {"project": "beta", "query": "RabbitMQ", "expected": d_b["path"]},
+            ], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main([
+                "eval", "--profile", "personal", "--cwd", str(self.repo_a),
+                "--holdout", str(holdout), "--json",
+            ])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        # Yalniz alpha kacani gelmeli, beta sismemeli
+        self.assertEqual(data["misses"]["total"], 1)
+        self.assertEqual(data["misses"]["rows"][0]["project"], "alpha")
+        # Holdout'ta projesiz satir alpha olarak devralinir, beta satiri suzulur
+        self.assertEqual(data["holdout"]["total"], 1)
+        self.assertEqual(data["holdout"]["rows"][0]["project"], "alpha")
+        self.assertTrue(data["holdout"]["rows"][0]["hit3"])
+
 
 if __name__ == "__main__":
     unittest.main()
