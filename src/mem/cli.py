@@ -78,9 +78,11 @@ def cmd_project_add(args) -> int:
     root, sd = _vault_ctx(args)
     roots = args.root or [os.getcwd()]
     res = vault.register_project(root, args.slug, roots, name=args.name, description=args.description or "",
-                                 state_dir=sd, tags=args.tag, budget_chars=args.budget)
+                                 state_dir=sd, tags=args.tag, budget_chars=args.budget,
+                                 bootstrap_mode=args.bootstrap_mode)
     budget_note = f"\nBootstrap bütçesi: {res['bootstrap_budget_chars']} kr" if res.get("bootstrap_budget_chars") else ""
-    _out(args, res, f"Proje {res['status']}: {res['slug']} ({res['name']})\nKökler: {', '.join(res['roots'])}{budget_note}")
+    mode_note = f"\nBootstrap modu: {res['bootstrap_mode']}" if res.get("bootstrap_mode") else ""
+    _out(args, res, f"Proje {res['status']}: {res['slug']} ({res['name']})\nKökler: {', '.join(res['roots'])}{budget_note}{mode_note}")
     return EXIT_OK
 
 
@@ -137,10 +139,14 @@ def cmd_search(args) -> int:
     scope = _scope_or_exit(args, root)
     if scope["status"] != "ok":
         return _unregistered(args, scope)
+    q_str = " ".join(args.query or []).strip()
+    if not q_str and not args.tag:
+        raise ValueError("Arama sorgusu veya en az bir --tag gerekli.")
     reranker, _advisor = _advisor_hooks(args, root, sd)
-    res = vault.search_memory(root, " ".join(args.query), project=scope["project"], limit=args.limit,
+    res = vault.search_memory(root, q_str, project=scope["project"], limit=args.limit,
                               include_superseded=args.include_superseded,
-                              include_archived=args.include_archived, state_dir=sd, reranker=reranker)
+                              include_archived=args.include_archived, state_dir=sd,
+                              reranker=reranker, tags=args.tag)
     lines = []
     for i, r in enumerate(res, 1):
         lines.append(f"{i}. [{r['kind']}] {r['title']}  ({r['doc_id']})  skor={r['score']:.4g}\n   {r['snippet']}")
@@ -237,7 +243,7 @@ def cmd_bootstrap(args) -> int:
     reranker, _advisor = _advisor_hooks(args, root, sd)
     res = vault.bootstrap_context(root, sd, project=scope["project"], task_hint=args.task,
                                   budget_chars=args.budget, reranker=reranker,
-                                  harness=args.harness, tags=args.tag)
+                                  harness=args.harness, tags=args.tag, mode=args.mode)
     _out(args, res, res["text"])
     return EXIT_OK
 
@@ -671,6 +677,20 @@ def cmd_doctor(args) -> int:
             over.append(f"{slug} ({mlen} kr{f', >{p_budget} bütçe aşımı' if mlen > p_budget else ''})")
     if invalid_budgets:
         add("WARN", "Bootstrap bütçe ayarı", f"geçersiz bütçe ayarı: {', '.join(invalid_budgets)}")
+    invalid_modes: list[str] = []
+    try:
+        config.resolve_bootstrap_mode(root, project=None, strict=True)
+    except ValueError as exc:
+        invalid_modes.append(f"genel ({exc})")
+    for proj in projects:
+        raw_p_mode = proj.get("bootstrap_mode")
+        if raw_p_mode is not None:
+            try:
+                config.validate_bootstrap_mode(raw_p_mode)
+            except ValueError as exc:
+                invalid_modes.append(f"{proj['slug']} ({exc})")
+    if invalid_modes:
+        add("WARN", "Bootstrap modu ayarı", f"geçersiz mod ayarı: {', '.join(invalid_modes)}")
     peak_pct = round(peak_len * 100 / peak_budget)
     if over:
         add("WARN", "Bootstrap kural bütçesi",
@@ -779,6 +799,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tag", action="append", help="proje etiketi (kural filtreleme için, ör. python, android)")
     s.add_argument("--budget", type=int, default=None,
                    help="proje bazlı bootstrap karakter bütçesi (500..50000; varsayılan: kasa/12000)")
+    s.add_argument("--bootstrap-mode", choices=config.BOOTSTRAP_MODES, default=None,
+                   help="proje bazlı bootstrap biçimi ('full' veya 'map'; varsayılan: kasa/'full')")
     s.set_defaults(func=cmd_project_add)
     s = psub.add_parser("list", parents=[common], help="kayıtlı projeler")
     s.set_defaults(func=cmd_project_list)
@@ -806,7 +828,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_rule)
 
     s = sub.add_parser("search", parents=[common, scoped, advisor_opt], help="hafızada ara")
-    s.add_argument("query", nargs="+")
+    s.add_argument("query", nargs="*")
+    s.add_argument("--tag", action="append", help="frontmatter etiket süzgeci (tekrarlanabilir; sorgusuz da çalışır)")
     s.add_argument("--limit", type=int, default=8)
     s.add_argument("--include-superseded", action="store_true")
     s.add_argument("--include-archived", action="store_true")
@@ -823,6 +846,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--task", help="görev ipucu")
     s.add_argument("--budget", type=int, default=None,
                    help="hedef karakter bütçesi (500..50000; varsayılan: proje > kasa > 12000)")
+    s.add_argument("--mode", choices=config.BOOTSTRAP_MODES, default=None,
+                   help="bağlam biçimi ('full' veya 'map'; varsayılan: proje > kasa > 'full')")
     s.add_argument("--harness", help="istemci/rol kimliği (harness:* kural filtresi için)")
     s.add_argument("--tag", action="append", help="oturum etiketi (proje kuralı etiket filtresi için, tekrarlanabilir)")
     s.set_defaults(func=cmd_bootstrap)

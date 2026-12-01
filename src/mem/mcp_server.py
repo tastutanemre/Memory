@@ -41,14 +41,19 @@ TOOLS = [
                              "budget_chars": {
                                  "type": "integer", "minimum": 500, "maximum": 50000,
                                  "description": "Hedef karakter bütçesi (varsayılan 12000; kasa/proje ayarıyla değişebilir). Zorunlu kurallar kesilmez ve açık konular + son oturum için 1200'er karakterlik taban pay korunduğundan toplam çıktı bu sınırı ~2400+ karakter aşabilir.",
+                             },
+                             "mode": {
+                                 "type": "string", "enum": ["full", "map"],
+                                 "description": "Bağlam biçimi (varsayılan: proje/kasa ayarı yoksa 'full'). 'map' modu zorunlu kuralları koruyup son devir + otomatik 'ne zaman aç -> hangi bölüm' bilgi haritası üretir.",
                              }}, ["cwd"]),
     },
     {
         "name": "memory_search",
-        "description": "Hafızada arar (Türkçe ek/kök duyarlı FTS5 BM25 + WikiLink grafı). Superseded/untrusted/arşiv notlar elenir.",
-        "inputSchema": _obj({"query": _STR, **_SCOPE_PROPS, "limit": {"type": "integer", "minimum": 1, "maximum": 30},
+        "description": "Hafızada arar (Türkçe ek/kök duyarlı FTS5 BM25 + WikiLink grafı; isteğe bağlı tags süzgeciyle doğrudan etiket üyeliğine göre de çağrılabilir). Superseded/untrusted/arşiv notlar elenir.",
+        "inputSchema": _obj({"query": _STR, "tags": _STR_LIST, **_SCOPE_PROPS,
+                             "limit": {"type": "integer", "minimum": 1, "maximum": 30},
                              "include_superseded": {"type": "boolean"}, "include_archived": {"type": "boolean"}},
-                            ["query"]),
+                            []),
     },
     {
         "name": "memory_read",
@@ -245,7 +250,7 @@ class McpServer:
         vr = self.vault_root
         for key in ("context", "alternatives", "rationale", "reason", "task_hint", "session_id", "harness",
                     "threads_mode", "scope", "query", "path", "expected_sha256", "title", "decision",
-                    "rule", "summary", "expected", "note", "heading"):
+                    "rule", "summary", "expected", "note", "heading", "mode"):
             if a.get(key) is not None and not isinstance(a[key], str):
                 raise ValueError(f"{key} string olmalı")
         for key in ("sources", "tags", "open_threads", "add_threads", "close_threads", "refs"):
@@ -276,7 +281,8 @@ class McpServer:
             res = vault.bootstrap_context(vr, sd, project=scope["project"], task_hint=a.get("task_hint"),
                                           budget_chars=raw_budget,
                                           reranker=self.reranker,
-                                          harness=effective_harness, tags=a.get("tags"))
+                                          harness=effective_harness, tags=a.get("tags"),
+                                          mode=a.get("mode"))
             return _text(res["text"])
         shared = name == "memory_decide" and (a.get("shared") is True or a.get("project") == "shared")
         scope = self._scope({**a, "project": None if shared else a.get("project")})
@@ -284,13 +290,14 @@ class McpServer:
             return self._refuse(scope)
         slug = scope["project"]
         if name == "memory_search":
-            q = a.get("query")
-            if not isinstance(q, str) or not q.strip():
-                raise ValueError("query zorunlu")
+            q = a.get("query") or ""
+            s_tags = a.get("tags")
+            if not q.strip() and not (s_tags and any(t.strip() for t in s_tags)):
+                raise ValueError("query veya tags zorunlu")
             res = vault.search_memory(vr, q, project=slug, limit=int(a.get("limit") or 8),
                                       include_superseded=bool(a.get("include_superseded")),
                                       include_archived=bool(a.get("include_archived")), state_dir=sd,
-                                      reranker=self.reranker)
+                                      reranker=self.reranker, tags=s_tags)
             return _text({"status": "ok", "count": len(res), "results": res})
         if name == "memory_read":
             for lkey in ("start_line", "end_line"):
