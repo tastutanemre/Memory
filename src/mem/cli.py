@@ -232,12 +232,16 @@ def cmd_eval(args) -> int:
         lines.append(f"  {str(r['rank'] or '-'):>3}  [{r['project'] or 'genel'}] {r['query']} -> {r['expected']}{cand}")
     h = res["holdout"]
     if h is not None:
+        inv_cnt = len(h.get("invalid_cases") or [])
         lines.append(
             f"\nHoldout seti: geçti={h['passed']}/{h['total']}, "
             f"ilk-3={h['hit3']}/{h['expected_total']} "
             f"(ilk {args.limit} dışı={h['out_of_limit']}, "
             f"yasak={h['forbidden_violations']}, kanarya={h['canary_leaks']}, "
-            f"boş-ihlali={h['unexpected_non_empty']})"
+            f"belge-gövde-kanarya={h['canary_in_returned_doc']}, "
+            f"boş-ihlali={h['unexpected_non_empty']}"
+            + (f", geçersiz={inv_cnt}" if inv_cnt else "")
+            + ")"
         )
         for r in h["rows"]:
             status = "OK" if r["passed"] else "FAIL"
@@ -248,13 +252,18 @@ def cmd_eval(args) -> int:
                 issues.append("yasak: " + ", ".join(r["forbidden_hits"]))
             if r["canary_leaks"]:
                 issues.append("kanarya: " + ", ".join(r["canary_leaks"]))
+            if r.get("canary_in_returned_doc"):
+                issues.append("belge-gövde-kanarya: " + ", ".join(r["canary_in_returned_doc"]))
             if r["expect_empty"] and r["actual_count"] > 0:
                 issues.append(f"boş bekleniyordu ({r['actual_count']} sonuç)")
             tail = f" | {'; '.join(issues)}" if issues else ""
             lines.append(f"  [{status:>4}] {pos:>3}  [{r['project'] or 'genel'}]{tag} {r['query']}{tail}")
+        for inv in h.get("invalid_cases") or []:
+            unk = f" ({', '.join(inv['unknown_fields'])})" if inv.get("unknown_fields") else ""
+            lines.append(f"  [GEÇERSİZ] satır #{inv['index']}: {inv['reason']}{unk}")
     _out(args, res, "\n".join(lines))
     if getattr(args, "strict", False):
-        if h is not None and h["failed"] > 0:
+        if h is not None and (h["failed"] > 0 or h["total"] == 0 or len(h.get("invalid_cases") or []) > 0):
             return EXIT_ERROR
         if h is None and m["still_missed"] > 0:
             return EXIT_ERROR

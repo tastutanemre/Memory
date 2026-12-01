@@ -159,7 +159,12 @@ class EvalQualitySuiteTests(IsolatedCase):
         self.assertEqual(h["failed"], 0)
         self.assertEqual(h["forbidden_violations"], 0)
         self.assertEqual(h["canary_leaks"], 0)
+        self.assertEqual(h["canary_in_returned_doc"], 0)
         self.assertEqual(h["unexpected_non_empty"], 0)
+        self.assertEqual(h["invalid_cases"], [])
+        # Geriye uyumluluk: kind olmayan eski holdout satiri initial_rank alanini korur
+        self.assertIn("initial_rank", h["rows"][0])
+        self.assertIsNone(h["rows"][0]["initial_rank"])
 
         # Kasa dosyalari bayt-birebir ayni kalmali ve doc_usage kirlenmemeli
         after_files = {
@@ -184,8 +189,9 @@ class EvalQualitySuiteTests(IsolatedCase):
             state_dir=self.state,
         )
 
-        # (1) yasak belge donuyor, (2) govdenin derinindeki kanarya (Turkce katlama dahil) siziyor,
-        # (3) bos beklenirken sonuc donuyor
+        # (1) yasak belge donuyor, (2) govdenin derinindeki kanarya yalniz canary_in_returned_doc olarak yakalanir
+        # (yanitta gorunmedigi icin canary_leaks=0), (3) yanitta gorunen kanarya canary_leaks=1 verir,
+        # (4) bos beklenirken sonuc donuyor
         suite_file = self.root.parent / "negatif_kalite.json"
         suite_file.write_text(
             json.dumps({
@@ -195,6 +201,11 @@ class EvalQualitySuiteTests(IsolatedCase):
                         "query": "gece yedekleme penceresi",
                         "yasak": [dec["path"]],
                         "kanarya": "izole-kanarya-ozel-9009",
+                    },
+                    {
+                        "proje": "proje-alfa",
+                        "query": "gece yedekleme penceresi",
+                        "kanarya": "03:00",
                     },
                     {
                         "proje": "proje-alfa",
@@ -214,19 +225,27 @@ class EvalQualitySuiteTests(IsolatedCase):
         )
         self.assertEqual(rc_default, 0)
         h = json.loads(out_default)["holdout"]
-        self.assertEqual(h["total"], 2)
+        self.assertEqual(h["total"], 3)
         self.assertEqual(h["expected_total"], 0)
         self.assertEqual(h["passed"], 0)
-        self.assertEqual(h["failed"], 2)
+        self.assertEqual(h["failed"], 3)
         self.assertEqual(h["forbidden_violations"], 1)
         self.assertEqual(h["canary_leaks"], 1)
+        self.assertEqual(h["canary_in_returned_doc"], 2)
         self.assertEqual(h["unexpected_non_empty"], 1)
+        # Satir 0: derin govde kanaryasi yanitta gorunmez (canary_leaks=[]), tam govdede yakalanir
         self.assertEqual(h["rows"][0]["forbidden_hits"], [dec["path"]])
-        self.assertEqual(h["rows"][0]["canary_leaks"], ["izole-kanarya-ozel-9009"])
+        self.assertEqual(h["rows"][0]["canary_leaks"], [])
+        self.assertEqual(h["rows"][0]["canary_in_returned_doc"], ["izole-kanarya-ozel-9009"])
         self.assertFalse(h["rows"][0]["passed"])
-        self.assertTrue(h["rows"][1]["expect_empty"])
-        self.assertGreaterEqual(h["rows"][1]["actual_count"], 1)
+        # Satir 1: ozette gorunen kanarya canary_leaks icinde yakalanir
+        self.assertEqual(h["rows"][1]["canary_leaks"], ["03:00"])
+        self.assertEqual(h["rows"][1]["canary_in_returned_doc"], ["03:00"])
         self.assertFalse(h["rows"][1]["passed"])
+        # Satir 2: bos beklenirken sonuc dondu
+        self.assertTrue(h["rows"][2]["expect_empty"])
+        self.assertGreaterEqual(h["rows"][2]["actual_count"], 1)
+        self.assertFalse(h["rows"][2]["passed"])
 
         # --strict modunda ihlal varsa sifir disi cikis kodu (1) ve okunabilir metin raporu
         rc_strict, out_text = self._run_cli_eval(
@@ -237,8 +256,73 @@ class EvalQualitySuiteTests(IsolatedCase):
         self.assertEqual(rc_strict, cli.EXIT_ERROR)
         self.assertIn("yasak=1", out_text)
         self.assertIn("kanarya=1", out_text)
+        self.assertIn("belge-gövde-kanarya=2", out_text)
         self.assertIn("boş-ihlali=1", out_text)
         self.assertIn("[FAIL]", out_text)
+
+    def test_limit_controls_visible_quality_assertions_and_strict_rejects_empty_or_unknown_fields(self) -> None:
+        d1 = vault.record_decision(
+            self.root, "proje-alfa", "Birincil Onbellek Katmani",
+            "Onbellek katmani bellek icinde hizli yanit verir. Onbellek onceliklidir.",
+            state_dir=self.state,
+        )
+        d2 = vault.record_decision(
+            self.root, "proje-alfa", "Ikincil Depolama Notu",
+            "Onbellek disinda uzun sureli kayitlar diskte durur.",
+            state_dir=self.state,
+        )
+        # d2 3. sirada doner: --limit 1 ve --limit 2 ile gorunmedigi icin GECER, --limit 3 ile YAKALANIR
+        lim_suite = self.root.parent / "limit_kalite.json"
+        lim_suite.write_text(
+            json.dumps({
+                "cases": [
+                    {
+                        "project": "proje-alfa",
+                        "query": "onbellek katmani",
+                        "expected": d1["path"],
+                        "forbidden": [d2["path"]],
+                    }
+                ]
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        rc1, out1 = self._run_cli_eval(
+            "--cwd", str(self.repo_a), "--holdout", str(lim_suite), "--limit", "1", "--strict", "--json",
+        )
+        self.assertEqual(rc1, 0, msg=out1)
+        h1 = json.loads(out1)["holdout"]
+        self.assertEqual(h1["forbidden_violations"], 0)
+        self.assertEqual(h1["rows"][0]["actual_count"], 1)
+
+        rc3, out3 = self._run_cli_eval(
+            "--cwd", str(self.repo_a), "--holdout", str(lim_suite), "--limit", "3", "--strict", "--json",
+        )
+        self.assertEqual(rc3, cli.EXIT_ERROR, msg=out3)
+        h3 = json.loads(out3)["holdout"]
+        self.assertEqual(h3["forbidden_violations"], 1)
+        self.assertEqual(h3["rows"][0]["forbidden_hits"], [d2["path"]])
+
+        # Bos holdout --strict ile hata dondurmeli
+        empty_suite = self.root.parent / "bos_kalite.json"
+        empty_suite.write_text(json.dumps({"cases": []}), encoding="utf-8")
+        rc_empty, _ = self._run_cli_eval(
+            "--cwd", str(self.repo_a), "--holdout", str(empty_suite), "--strict", "--json",
+        )
+        self.assertEqual(rc_empty, cli.EXIT_ERROR)
+
+        # Alan adi yanlis yazilmis holdout --strict ile hata dondurmeli
+        typo_suite = self.root.parent / "hatali_alan.json"
+        typo_suite.write_text(
+            json.dumps({"cases": [{"project": "proje-alfa", "query": "onbellek", "forbiden": [d2["path"]]}]}),
+            encoding="utf-8",
+        )
+        rc_typo, out_typo = self._run_cli_eval(
+            "--cwd", str(self.repo_a), "--holdout", str(typo_suite), "--strict", "--json",
+        )
+        self.assertEqual(rc_typo, cli.EXIT_ERROR)
+        inv = json.loads(out_typo)["holdout"]["invalid_cases"]
+        self.assertEqual(len(inv), 1)
+        self.assertEqual(inv[0]["unknown_fields"], ["forbiden"])
 
     def test_rejects_path_traversal_in_forbidden_list(self) -> None:
         bad_file = self.root.parent / "bad_holdout.json"
