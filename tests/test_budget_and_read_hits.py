@@ -127,6 +127,43 @@ class BudgetAndReadHitsTests(IsolatedCase):
         self.assertEqual(chk4["level"], "WARN")
         self.assertIn("geçersiz bütçe ayarı", chk4["detail"])
 
+    def test_doctor_exact_threshold_and_unrounded_peak_ratio(self):
+        v, s = self.make_vault("personal")
+        repo_s = self.make_repo("edge-small")
+        repo_l = self.make_repo("edge-large")
+        vault.register_project(v, "edge-small", [str(repo_s)], name="Edge Small", state_dir=s, budget_chars=1001)
+        vault.register_project(v, "edge-large", [str(repo_l)], name="Edge Large", state_dir=s, budget_chars=20000)
+
+        # Strip Core.md and Kurallar.md bodies to empty so project Kurallar.md controls exact mandatory length
+        (v / "Core.md").write_text("---\ntitle: Core\nkind: knowledge\nstatus: active\n---\n\n", encoding="utf-8")
+        (v / "Kurallar.md").write_text("---\ntitle: Genel\nkind: rule\nstatus: active\n---\n\n", encoding="utf-8")
+
+        def _set_exact_mandatory_len(slug: str, name: str, target_len: int) -> None:
+            header = f"# Hafıza bağlamı — {name} ({slug})\n\n## Proje kuralları ({slug})\n\n"
+            pad = target_len - len(header)
+            self.assertGreater(pad, 0)
+            (v / "projects" / slug / "Kurallar.md").write_text(
+                f"---\ntitle: {name}\nkind: rule\nstatus: active\n---\n\n" + ("a" * pad),
+                encoding="utf-8",
+            )
+
+        # 750 / 1001 = 74.93% < 75% -> PASS; 14990 / 20000 = 74.95% < 75% -> PASS
+        _set_exact_mandatory_len("edge-small", "Edge Small", 750)
+        _set_exact_mandatory_len("edge-large", "Edge Large", 14990)
+        doc_pass = self._cli_json("doctor", "--profile", "personal", "--json")
+        chk_pass = [c for c in doc_pass["checks"] if c["name"] == "Bootstrap kural bütçesi"][0]
+        self.assertEqual(chk_pass["level"], "PASS")
+        self.assertIn("14990 kr (%75 / 20000)", chk_pass["detail"])
+
+        # 751 / 1001 = 75.02% >= 75% -> WARN and MUST be reported as peak over 14990/20000 (74.95%)
+        _set_exact_mandatory_len("edge-small", "Edge Small", 751)
+        doc_warn = self._cli_json("doctor", "--profile", "personal", "--json")
+        chk_warn = [c for c in doc_warn["checks"] if c["name"] == "Bootstrap kural bütçesi"][0]
+        self.assertEqual(chk_warn["level"], "WARN")
+        self.assertIn("en yüksek=751 kr (%75 / 1001)", chk_warn["detail"])
+        self.assertIn("edge-small", chk_warn["detail"])
+        self.assertNotIn("edge-large", chk_warn["detail"])
+
     def _read_hits(self, state_dir, doc_id: str) -> tuple[int, str | None, str | None] | None:
         conn = store.connect(state_dir)
         try:

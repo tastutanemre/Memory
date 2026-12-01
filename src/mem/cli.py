@@ -632,11 +632,10 @@ def cmd_doctor(args) -> int:
     vault_wide_len = len("\n\n".join(v_mandatory))
     try:
         v_budget = config.resolve_bootstrap_budget(root, project=None, strict=True)
-        peak_pct = round(vault_wide_len * 100 / v_budget)
         peak_len = vault_wide_len
         peak_budget = v_budget
         over: list[str] = []
-        if vault_wide_len >= int(v_budget * 0.75):
+        if 4 * vault_wide_len >= 3 * v_budget:
             over.append(f"genel ({vault_wide_len} kr{f', >{v_budget} bütçe aşımı' if vault_wide_len > v_budget else ''})")
         for proj in projects:
             slug = proj["slug"]
@@ -652,11 +651,13 @@ def cmd_doctor(args) -> int:
             if prules is not None:
                 mandatory.append(f"## Proje kuralları ({slug})\n\n" + (prules or "(kural yok)"))
             mlen = len("\n\n".join(mandatory))
-            mpct = round(mlen * 100 / p_budget)
-            if (mpct, mlen) > (peak_pct, peak_len):
-                peak_pct, peak_len, peak_budget = mpct, mlen, p_budget
-            if mlen >= int(p_budget * 0.75):
+            lhs = mlen * peak_budget
+            rhs = peak_len * p_budget
+            if lhs > rhs or (lhs == rhs and mlen > peak_len):
+                peak_len, peak_budget = mlen, p_budget
+            if 4 * mlen >= 3 * p_budget:
                 over.append(f"{slug} ({mlen} kr{f', >{p_budget} bütçe aşımı' if mlen > p_budget else ''})")
+        peak_pct = round(peak_len * 100 / peak_budget)
         if over:
             add("WARN", "Bootstrap kural bütçesi",
                 f"en yüksek={peak_len} kr (%{peak_pct} / {peak_budget}); aşan kapsamlar: {', '.join(over)}")
