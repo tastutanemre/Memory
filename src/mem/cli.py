@@ -585,6 +585,45 @@ def cmd_doctor(args) -> int:
             f"en yüksek={max_len} kr (%{pct} / 8000); aşan kapsamlar: {', '.join(over)}")
     else:
         add("PASS", "Bootstrap kural bütçesi", f"en yüksek={max_len} kr (%{pct} / 8000)")
+
+    try:
+        health = vault.usage_health_summary(root, sdir)
+        # Makbuz yuku
+        r_detail = (
+            f"aktif={health['active_receipts']}, arşiv={health['archived_receipts']}, "
+            f"{health['compact_days']}+ gün (compact adayı)={health['compactable_receipts']}"
+        )
+        if health["compactable_receipts"] >= 20 or health["active_receipts"] >= 400:
+            add("WARN", "Makbuz yükü", r_detail + "; 'mem compact' çalıştırılabilir")
+        else:
+            add("PASS", "Makbuz yükü", r_detail)
+
+        # Bayat acik konular
+        stale = health["stale_projects"]
+        if stale:
+            s_list = ", ".join(f"{x['project']} ({x['open_count']} açık, {x['age_days']}g)" for x in stale[:6])
+            if len(stale) > 6:
+                s_list += f" (+{len(stale) - 6})"
+            add("WARN", "Bayat açık konular",
+                f"{len(stale)} proje ({health['stale_thread_days']}+ gün güncellenmedi): {s_list}")
+        else:
+            add("PASS", "Bayat açık konular",
+                f"0 bayat proje (eşik: {health['stale_thread_days']} gün; toplam {health['total_open_threads']} açık konu)")
+
+        # Kullanim sayaci (30 gun; salt bilgilendirme — dusuk okunma silme gerekcesi degildir)
+        u_note = (
+            "sayaç yeni başladı"
+            if health["tracked_usage_rows"] == 0
+            else f"son {health['unused_days']}g dönen={health['hit_within_window']}/{health['total_active_notes']} aktif not"
+        )
+        add(
+            "PASS",
+            f"Kullanım sayacı ({health['unused_days']} gün)",
+            f"{u_note}, hiç dönmeyen={health['unhit_within_window']} (karar={health['unhit_decisions']}; "
+            "bilgi amaçlı — düşük okunma silme gerekçesi değildir)",
+        )
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        add("WARN", "Kullanım/sağlık özeti", str(exc))
     return _doctor_report(args, checks)
 
 

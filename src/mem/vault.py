@@ -8,6 +8,7 @@ import json
 import os
 import posixpath
 import re
+import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -48,6 +49,7 @@ __all__ = [
     "read_note",
     "search_memory",
     "sync_index",
+    "usage_health_summary",
     "slugify",
 ]
 
@@ -628,10 +630,16 @@ def search_memory(vault_root, query: str, project: str | None = None, limit: int
     conn = store.connect(ctx.state_dir)
     try:
         store.sync_vault(conn, ctx.vault_root)
-        return search_vault(conn, query, project=project, limit=limit,
-                            include_superseded=include_superseded,
-                            include_archived=include_archived, kinds=klist,
-                            reranker=_gate_external(ctx, reranker))
+        results = search_vault(conn, query, project=project, limit=limit,
+                               include_superseded=include_superseded,
+                               include_archived=include_archived, kinds=klist,
+                               reranker=_gate_external(ctx, reranker))
+        if results:
+            try:
+                store.record_usage(conn, [r["doc_id"] for r in results], "search")
+            except sqlite3.Error:
+                pass
+        return results
     finally:
         conn.close()
 
@@ -928,6 +936,24 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
                 relevant.append({k: r[k] for k in ("doc_id", "title", "kind", "heading_path", "snippet", "score")})
                 if len(relevant) >= 4:
                     break
+        hit_ids: list[str] = []
+        if core:
+            hit_ids.append("Core.md")
+        if grules:
+            hit_ids.append("Kurallar.md")
+        if slug:
+            if prules is not None:
+                hit_ids.append(f"projects/{slug}/Kurallar.md")
+            if threads is not None:
+                hit_ids.append(f"projects/{slug}/Acik-Konular.md")
+            if last is not None and last.strip():
+                hit_ids.append(f"projects/{slug}/Son-Oturum.md")
+        hit_ids.extend(r["doc_id"] for r in relevant)
+        if hit_ids:
+            try:
+                store.record_usage(conn, hit_ids, "bootstrap")
+            except sqlite3.Error:
+                pass
     finally:
         conn.close()
 
@@ -2075,3 +2101,122 @@ def compact_receipts(vault_root, older_than_days: int = 14, project: str | None 
             if not dry_run and compacted > 0:
                 sess.sync()
     return {"status": "ok", "dry_run": dry_run, "compacted": compacted, "summaries": sorted(summary_ids)}
+
+
+# ---------------------------------------------------------------- kullanim ve saglik ozeti
+
+
+def _parse_updated_dt(meta: dict, st_mtime: float) -> datetime:
+    for k in ("updated_at", "created_at"):
+        raw = meta.get(k)
+        if raw:
+            try:
+                dt = datetime.fromisoformat(str(raw))
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone().replace(tzinfo=None)
+                return dt
+            except ValueError:
+                pass
+    return datetime.fromtimestamp(st_mtime)
+
+
+def usage_health_summary(
+    vault_root,
+    state_dir=None,
+    stale_thread_days: int = 14,
+    unused_days: int = 30,
+    compact_days: int = 14,
+    now: datetime | None = None,
+) -> dict:
+    """Kasa sagligi ve kullanim sayaci ozeti (salt okuma; doctor tarafindan kullanilir).
+
+    Dusuk okunma tek basina silme gerekcesi degildir; yalnizca yuk gorunurlugu saglar.
+    """
+    ctx = _ctx(vault_root, state_dir)
+    ref_now = now or _now()
+    stale_cutoff = ref_now - timedelta(days=max(0, int(stale_thread_days)))
+    compact_cutoff_iso = (ref_now - timedelta(days=max(0, int(compact_days)))).isoformat(timespec="seconds")
+    unused_cutoff_iso = (ref_now - timedelta(days=max(0, int(unused_days)))).isoformat(timespec="seconds")
+
+    # 1) Bayat acik konular (Acik-Konular.md icinde acik madde olup stale_thread_days'dir guncellenmeyen projeler)
+    total_open_threads = 0
+    stale_projects: list[dict] = []
+    for proj in config.load_projects(ctx.vault_root):
+        slug = proj["slug"]
+        tpath = ctx.vault_root / "projects" / slug / "Acik-Konular.md"
+        if not tpath.is_file():
+            continue
+        try:
+            st = tpath.stat()
+            raw = tpath.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            continue
+        tmeta, tbody = parse_markdown(raw)
+        _, _, items = _split_threads_body(tbody, proj.get("name") or slug)
+        open_count = len(items)
+        total_open_threads += open_count
+        if open_count <= 0:
+            continue
+        dt = _parse_updated_dt(tmeta, st.st_mtime)
+        if dt <= stale_cutoff:
+            age_days = max(0, int((ref_now - dt).total_seconds() // 86400))
+            stale_projects.append({"project": slug, "open_count": open_count, "age_days": age_days})
+    stale_projects.sort(key=lambda x: (-x["age_days"], x["project"]))
+
+    # 2) Makbuz yuku + 3) Son N gunde hic donmemis notlar (state_dir/index.sqlite3)
+    conn = store.connect(ctx.state_dir)
+    try:
+        active_receipts = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE kind='receipt' AND status='active' "
+            "AND doc_id NOT LIKE 'receipts/%-ozet.md'"
+        ).fetchone()[0]
+        archived_receipts = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE kind='receipt' AND status='archived'"
+        ).fetchone()[0]
+        compactable_receipts = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE kind='receipt' AND status='active' "
+            "AND doc_id NOT LIKE 'receipts/%-ozet.md' AND trust='trusted' "
+            "AND COALESCE(NULLIF(updated_at, ''), NULLIF(created_at, ''), '') != '' "
+            "AND COALESCE(NULLIF(updated_at, ''), created_at) < ?",
+            (compact_cutoff_iso,),
+        ).fetchone()[0]
+
+        tracked_usage_rows = conn.execute("SELECT COUNT(*) FROM doc_usage").fetchone()[0]
+        rows = conn.execute(
+            "SELECT d.doc_id, d.kind, u.last_hit_at "
+            "FROM documents d LEFT JOIN doc_usage u ON u.doc_id = d.doc_id "
+            "WHERE d.status = 'active' AND d.kind != 'receipt' "
+            "AND d.doc_id NOT LIKE 'archive/%' "
+            "AND d.doc_id NOT IN (SELECT older_doc_id FROM supersedes)"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    total_active_notes = len(rows)
+    hit_within_window = 0
+    unhit_within_window = 0
+    unhit_decisions = 0
+    for r in rows:
+        lh = r["last_hit_at"] or ""
+        if lh and lh >= unused_cutoff_iso:
+            hit_within_window += 1
+        else:
+            unhit_within_window += 1
+            if r["kind"] == "decision":
+                unhit_decisions += 1
+
+    return {
+        "stale_thread_days": int(stale_thread_days),
+        "total_open_threads": total_open_threads,
+        "stale_projects": stale_projects,
+        "compact_days": int(compact_days),
+        "active_receipts": active_receipts,
+        "archived_receipts": archived_receipts,
+        "compactable_receipts": compactable_receipts,
+        "unused_days": int(unused_days),
+        "tracked_usage_rows": tracked_usage_rows,
+        "total_active_notes": total_active_notes,
+        "hit_within_window": hit_within_window,
+        "unhit_within_window": unhit_within_window,
+        "unhit_decisions": unhit_decisions,
+    }

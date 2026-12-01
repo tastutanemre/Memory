@@ -268,7 +268,7 @@ python mem.py connect devin --profile personal
 python mem.py doctor --profile personal
 ```
 
-`doctor` komutu; Python sürümünü, SQLite FTS5 desteğini, kasa dizinini, `.mem-vault.json` ve DLP kalkanını, `state_dir` izolasyonunu, yazar kilidini, FTS5 indeks bütünlüğünü, kayıtlı proje köklerinin varlığını ve proje bazında **bootstrap zorunlu kural bütçesini** tek seferde denetler.
+`doctor` komutu; Python sürümünü, SQLite FTS5 desteğini, kasa dizinini, `.mem-vault.json` ve DLP kalkanını, `state_dir` izolasyonunu, yazar kilidini, FTS5 indeks bütünlüğünü, kayıtlı proje köklerinin varlığını, proje bazında **bootstrap zorunlu kural bütçesini**, **makbuz yükünü** (`compact` adayı), **bayat açık konuları** (14+ gün güncellenmeyen) ve `state_dir` içindeki kasa dışı **30 günlük kullanım sayacını** (`search` / `bootstrap` isabetleri; düşük okunma tek başına silme gerekçesi değildir) tek seferde denetler.
 
 ---
 
