@@ -152,6 +152,89 @@ class MemoryAuditTests(IsolatedCase):
         }
         self.assertEqual(before_files, after_files)
 
+    def test_frontmatter_line_numbers_clause_guards_and_markdown_relative_url_decode(self):
+        v, s = self.make_vault("personal")
+        repo = self.make_repo("audit-edge")
+        vault.register_project(v, "audit-edge", [str(repo)], state_dir=s)
+
+        # Existing file with Turkish char + space in project folder
+        (v / "projects" / "audit-edge" / "İki renk.md").write_text(
+            "---\ntitle: İki renk\nkind: note\nproject: audit-edge\nstatus: active\n---\n\nİçerik.\n",
+            encoding="utf-8",
+        )
+        # Note with 6-line frontmatter:
+        # L1: ---  L2: title  L3: kind  L4: project  L5: status  L6: ---  L7: blank
+        # L8: valid URL-encoded link to "İki renk.md"
+        # L9: broken relative markdown link to "Core.md" (Core.md is at vault root, not projects/audit-edge/)
+        # L10: broken wikilink
+        edge_note = v / "projects" / "audit-edge" / "satir-ve-baglanti.md"
+        edge_note.write_text(
+            "---\n"
+            "title: Satır Testi\n"
+            "kind: note\n"
+            "project: audit-edge\n"
+            "status: active\n"
+            "---\n"
+            "\n"
+            "Geçerli URL kodlamalı: [İki renk](%C4%B0ki%20renk.md)\n"
+            "Göreli eksik: [Kök](Core.md)\n"
+            "Kırık wiki: [[yok-wiki]]\n",
+            encoding="utf-8",
+        )
+
+        # Older receipt (2026-11-01) mentioning PR #7206 merged BEFORE hand-added thread
+        (v / "receipts" / "2026-11").mkdir(parents=True, exist_ok=True)
+        (v / "receipts" / "2026-11" / "eski-7206.md").write_text(
+            "---\ntitle: Eski\nkind: receipt\nproject: audit-edge\nstatus: active\n"
+            "created_at: '2026-11-01T10:00:00'\nupdated_at: '2026-11-01T10:00:00'\n---\n\n"
+            "# Makbuz\n\nPR #7206 birleştirildi.\n",
+            encoding="utf-8",
+        )
+
+        # Open 5 threads via hand-edit (exact line numbers known: L10..L14)
+        t_path = v / "projects" / "audit-edge" / "Acik-Konular.md"
+        t_path.write_text(
+            "---\n"
+            "title: audit-edge açık konular\n"
+            "kind: threads\n"
+            "project: audit-edge\n"
+            "status: active\n"
+            "---\n"
+            "\n"
+            "# audit-edge — Açık Konular\n"
+            "\n"
+            "- [ ] PR #7201 kontrol edilecek\n"
+            "- [ ] PR #7203 birleştirme bekliyor\n"
+            "- [ ] PR #7204 birleştirme bekliyor\n"
+            "- [ ] PR #7205 inceleme bekliyor\n"
+            "- [ ] PR #7206 elle eklendi\n",
+            encoding="utf-8",
+        )
+
+        # Newer receipt with question, sub-part completion, and multi-ID comma sentence
+        vault.finish_session(
+            v, "audit-edge",
+            "PR #7201 tamamlandı mı? PR #7203 testleri tamamlandı. PR #7204 birleştirildi, PR #7205 incelemede.",
+            session_id="s-guards", harness="claude", state_dir=s,
+        )
+
+        res = vault.audit_memory(v, project="audit-edge", state_dir=s)
+
+        # (1) & (3) Broken links: exact 1-based file line numbers (L9, L10), URL-encoded "İki renk.md" is NOT broken
+        bl = {(b["doc_id"], b["line"], b["target"]) for b in res["broken_links"]}
+        self.assertEqual(bl, {
+            ("projects/audit-edge/satir-ve-baglanti.md", 9, "Core.md"),
+            ("projects/audit-edge/satir-ve-baglanti.md", 10, "yok-wiki"),
+        })
+
+        # (1) & (2) ONLY PR #7204 (at exact file line 12) is stale_completed; #7201, #7203, #7205, #7206 stay unverified
+        self.assertEqual(len(res["stale_completed"]), 1)
+        st = res["stale_completed"][0]
+        self.assertEqual(st["matched_ids"], ["pr:7204"])
+        self.assertEqual(st["line"], 12)
+        unv_by_line = {u["line"]: u["text"] for u in res["unverified"]}
+        self.assertEqual(set(unv_by_line.keys()), {10, 11, 13, 14})
+
 
 if __name__ == "__main__":
     unittest.main()

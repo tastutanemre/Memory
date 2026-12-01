@@ -9,7 +9,7 @@ import posixpath
 import re
 
 from . import config, store
-from .frontmatter import parse_markdown
+from .frontmatter import parse_markdown_with_offset
 from .lock import PathTraversalError, _fs_path, resolve_in_vault
 from .turkish import fold_tr
 
@@ -28,32 +28,55 @@ _THREAD_REF_RE = re.compile(r"(?i)\bt:([a-z0-9_-]{4,16})\b")
 _HASH_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d{1,6})\b")
 
 # Acik tamamlanma kaniti sozcukleri (fold_tr sonrasi ASCII kucuk harf)
-_COMPLETION_RE = re.compile(
+_STRONG_CLOSE_RE = re.compile(
     r"\b("
-    r"birlestirildi|birlesti|merged|tamamlandi|kapatildi|kapandi|cozuldu|"
-    r"yayinlandi|canliya\s+alindi|bitti|done|closed|fixed|shipped|deployed|"
-    r"resolved|completed|squash\s+ile\s+birlestirildi|squash\s+olarak\s+birlestirildi"
+    r"birlestirildi|birlesti|merged|kapatildi|kapandi|closed|"
+    r"yayinlandi|canliya\s+alindi|shipped|deployed|"
+    r"squash\s+ile\s+birlestirildi|squash\s+olarak\s+birlestirildi"
     r")\b"
 )
+_GENERAL_DONE_RE = re.compile(
+    r"\b(tamamlandi|cozuldu|bitti|done|fixed|resolved|completed)\b"
+)
+_SUBPART_NOUN_RE = re.compile(
+    r"\b("
+    r"test|testi|testler|testleri|taslak|taslagi|inceleme|incelemesi|"
+    r"analiz|analizi|hazirlik|hazirligi|plan|plani|kurulum|kurulumu|"
+    r"kod|kodu|yazim|yazimi|dokuman|dokumani|belge|belgesi|"
+    r"review|tests|draft|checks|ci"
+    r")\b"
+)
+_QUESTION_RE = re.compile(r"\?|\b(?:mi|mu)\b")
 # Olumsuzlama veya hala bekliyor ifadeleri ayni cumlede/satirda geciyorsa tamamlanma kaniti sayilmaz
 _NEGATION_RE = re.compile(
     r"\b("
     r"bekliyor|bekleniyor|birlestirilmedi|birlestirilmemis|tamamlanmadi|tamamlanmamis|"
     r"kapatilmadi|kapatilmamis|yapilmadi|yapilmamis|cozulmedi|bitmedi|acik\s+kaldi|"
-    r"pending|waiting|not\s+merged|unmerged|not\s+done|not\s+closed|still\s+open|wip|taslak"
+    r"incelemede|pending|waiting|not\s+merged|unmerged|not\s+done|not\s+closed|still\s+open|wip|taslak"
     r")\b"
 )
+_PCT_RE = re.compile(r"(?:%[0-9A-Fa-f]{2})+")
+
+
+def _percent_decode(text: str) -> str:
+    def _repl(m: re.Match) -> str:
+        raw = bytes.fromhex(m.group(0).replace("%", ""))
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return m.group(0)
+    return _PCT_RE.sub(_repl, text)
 
 
 def _strip_code_spans(line: str) -> str:
     return _INLINE_CODE_RE.sub("", line)
 
 
-def _iter_non_code_lines(body: str):
-    """Kod citleri (``` / ~~~) disindaki (satir_no, temiz_satir) ciftlerini uretir."""
+def _iter_non_code_lines(body: str, start_line: int = 1):
+    """Kod citleri (``` / ~~~) disindaki (1-tabanli dosya satir_no, temiz_satir) ciftlerini uretir."""
     fence_char: str | None = None
     fence_len = 0
-    for idx, raw in enumerate(body.split("\n"), 1):
+    for idx, raw in enumerate(body.split("\n"), start_line):
         fm = _FENCE_RE.match(raw)
         if fm:
             marker = fm.group(1)
@@ -101,23 +124,39 @@ def _extract_work_ids(text: str) -> set[str]:
 
 
 def _sentence_has_completion_for_id(text: str, target_ids: set[str]) -> str | None:
-    """Hedef kimliklerden biriyle ayni cumlede/satirda olumsuzlanmamis tamamlanma kaniti arar."""
+    """Hedef kimliklerden biriyle ayni yan-cumlede soru/olumsuzlama/alt-parca olmadan tamamlanma kaniti arar."""
     for raw_line in (text or "").replace("\r\n", "\n").split("\n"):
         s = raw_line.strip()
         if not s:
             continue
-        # Acik konular blogundaki "- ..." satirlari tamamlanma kaniti degil, acik is listesidir
         if s.startswith("- [ ]") or s.startswith("**Açık konular:**"):
             continue
-        # Cumlelere bolerek ilgili kimlik ve tamamlanma fiilinin ayni baglamda olmasini zorunlu kil
-        parts = re.split(r"(?<=[.!?;])\s+", s)
-        for seg in parts:
+        # Once cumlelere bol, sonra birden fazla kimlik tasiyan cumleleri yan-cumlelere ayir
+        sentences = re.split(r"(?<=[.!?;])\s+", s)
+        clauses: list[str] = []
+        for sent in sentences:
+            if len(_extract_work_ids(sent)) > 1:
+                clauses.extend(re.split(r"\s*(?:,|—|\||;|\bama\b|\bancak\b)\s*", sent))
+            else:
+                clauses.append(sent)
+        for seg in clauses:
+            seg = seg.strip()
+            if not seg:
+                continue
             seg_ids = _extract_work_ids(seg)
             if not (seg_ids & target_ids):
                 continue
             folded = fold_tr(seg)
-            if _COMPLETION_RE.search(folded) and not _NEGATION_RE.search(folded):
-                return seg.strip()[:220]
+            # Soru cumleleri ("PR #7201 tamamlandi mi?") veya olumsuzlamalar kanit degildir
+            if "?" in seg or _QUESTION_RE.search(folded) or _NEGATION_RE.search(folded):
+                continue
+            if _STRONG_CLOSE_RE.search(folded):
+                return seg[:220]
+            if _GENERAL_DONE_RE.search(folded):
+                # "PR #7203 testleri tamamlandi" gibi alt-parca tamamlamasi PR'in kendisini kapatmaz
+                if any(wid.startswith("pr:") for wid in (seg_ids & target_ids)) and _SUBPART_NOUN_RE.search(folded):
+                    continue
+                return seg[:220]
     return None
 
 
@@ -145,11 +184,12 @@ def _link_target_exists(
     if is_wikilink:
         t = t.split("|", 1)[0].strip()
     else:
-        # Markdown [text](target "title") -> opsiyonel title kismi ayrilir
+        # Markdown [text](target "title") -> opsiyonel title kismi ayrilir ve %XX acilir
         if " " in t and (t.endswith('"') or t.endswith("'")):
             t = t.split(" ", 1)[0].strip()
         if t.startswith("<") and t.endswith(">"):
             t = t[1:-1].strip()
+        t = _percent_decode(t)
     t = t.split("#", 1)[0].strip()
     if not t:
         return True  # ayni dosya ici #baslik baglantisi
@@ -159,11 +199,15 @@ def _link_target_exists(
     if "\\" in t:
         t = t.replace("\\", "/")
 
-    # Goreli cozumleme (kaynak klasoru ve kasa koku)
+    # Goreli cozumleme:
+    # - Standart Markdown goreli baglantilari YALNIZ kaynak dosyanin klasorune gore cozulur.
+    # - WikiLink'ler kaynak klasoru veya kasa kokunden cozulebilir.
     src_dir = posixpath.dirname(src_doc_id)
     candidates: list[str] = []
     if t.startswith("/"):
         candidates.append(t.lstrip("/"))
+    elif not is_wikilink:
+        candidates.append(posixpath.normpath(posixpath.join(src_dir, t)) if src_dir else posixpath.normpath(t))
     else:
         if src_dir:
             candidates.append(posixpath.normpath(posixpath.join(src_dir, t)))
@@ -205,9 +249,9 @@ def _in_audit_scope(doc_id: str, doc_project: str | None, scope_project: str | N
     return False
 
 
-def _parse_open_threads(body: str) -> list[dict]:
+def _parse_open_threads(body: str, start_line: int = 1) -> list[dict]:
     items: list[dict] = []
-    for line_no, raw in _iter_non_code_lines(body):
+    for line_no, raw in _iter_non_code_lines(body, start_line=start_line):
         m = _THREAD_LINE_RE.match(raw)
         if not m:
             continue
@@ -295,7 +339,7 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
             raw_text = Path(_fs_path(full)).read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
         except OSError:
             continue
-        meta, body = parse_markdown(raw_text)
+        meta, body, body_start_line = parse_markdown_with_offset(raw_text)
         kind, doc_proj, status, trust = store.classify(rel, meta)
         if trust != "trusted" or status in ("archived", "superseded"):
             continue
@@ -303,8 +347,8 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
             continue
         scanned_docs += 1
 
-        # 1. Kirik baglanti denetimi (kod bloklari ve satir ici kod haric)
-        for line_no, line in _iter_non_code_lines(body):
+        # 1. Kirik baglanti denetimi (kod bloklari ve satir ici kod haric; 1-tabanli dosya satir numarasiyla)
+        for line_no, line in _iter_non_code_lines(body, start_line=body_start_line):
             if project is not None and rel == "Kurallar.md":
                 sm = _SCOPE_POINTER_RE.match(line)
                 if sm and sm.group(1).lower() != project.lower():
@@ -338,7 +382,7 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
 
         # 2. Acik konular ve kanit havuzunu topla
         if kind == "threads" and rel.startswith("projects/"):
-            thread_files.append((rel, doc_proj, body, st.st_mtime))
+            thread_files.append((rel, doc_proj, body, body_start_line, st.st_mtime))
         elif kind == "session":
             base_dt = _parse_dt(
                 str(meta.get("updated_at") or meta.get("created_at") or meta.get("date") or ""),
@@ -376,8 +420,8 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
     stale_completed: list[dict] = []
     unverified: list[dict] = []
 
-    for t_doc_id, t_proj, t_body, _t_mtime in sorted(thread_files, key=lambda x: x[0]):
-        items = _parse_open_threads(t_body)
+    for t_doc_id, t_proj, t_body, t_start_line, t_mtime in sorted(thread_files, key=lambda x: x[0]):
+        items = _parse_open_threads(t_body, start_line=t_start_line)
         # Ayni projenin (veya ortak kararlarin) kanitlarini sec
         proj_evidence = [
             e for e in evidence_docs
@@ -399,6 +443,10 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
                         opened_receipt_ids.add(ev["doc_id"])
                         if opened_dt is None or ev["dt"] < opened_dt:
                             opened_dt = ev["dt"]
+            # Acilis tarihi acik degilse ve acan makbuz yoksa dosyanin mtime'ini alt sinir al;
+            # boylece elle eklenen yeni acik konu daha eski bir makbuzla yanlislikla kapatilmaz.
+            if opened_dt is None and t_mtime > 0:
+                opened_dt = datetime.fromtimestamp(t_mtime).replace(microsecond=0)
 
             # Yalniz kesin is/PR/ticket kimligi varsa (salt thread ID haric) tamamlanma kaniti ara
             matchable_ids = {wid for wid in work_ids if not wid.startswith("thread:")}
