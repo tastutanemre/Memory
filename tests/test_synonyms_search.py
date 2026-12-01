@@ -26,15 +26,15 @@ class OfflineSynonymsSearchTests(IsolatedCase):
             state_dir=self.state,
         )
         d2 = vault.record_decision(
-            self.root, "svc", "Kombin Motoru LLM Kullanımı",
-            "Kombin üretimi deterministiktir; LLM yalnız etiketleme için kullanılır.",
+            self.root, "svc", "Öneri Motoru LLM Kullanımı",
+            "Öneri sıralaması deterministiktir; LLM yalnız etiketleme için kullanılır.",
             state_dir=self.state,
         )
 
         # synonyms.json yokken kelime ortusmesi olmayan serbest sorgular eslesmez
         self.assertEqual(vault.search_memory(self.root, "önbellek ne zaman bayatlar", project="svc", state_dir=self.state), [])
         self.assertEqual(
-            vault.search_memory(self.root, "kıyafet önerisini yapay zeka mı belirliyor", project="svc", state_dir=self.state),
+            vault.search_memory(self.root, "tavsiye listesini yapay zeka mı belirliyor", project="svc", state_dir=self.state),
             [],
         )
 
@@ -43,7 +43,7 @@ class OfflineSynonymsSearchTests(IsolatedCase):
             json.dumps({
                 "groups": [
                     ["önbellek", "cache", "redis", "ttl"],
-                    ["kıyafet", "kombin", "giysi"],
+                    ["tavsiye", "öneri", "sıralama"],
                     ["yapay zeka", "llm", "ai"],
                 ]
             }, ensure_ascii=False, indent=2),
@@ -54,7 +54,7 @@ class OfflineSynonymsSearchTests(IsolatedCase):
         self.assertTrue(res1 and res1[0]["doc_id"] == d1["path"])
 
         res2 = vault.search_memory(
-            self.root, "kıyafet önerisini yapay zeka mı belirliyor", project="svc", state_dir=self.state,
+            self.root, "tavsiye listesini yapay zeka mı belirliyor", project="svc", state_dir=self.state,
         )
         self.assertTrue(res2 and res2[0]["doc_id"] == d2["path"])
 
@@ -67,19 +67,19 @@ class OfflineSynonymsSearchTests(IsolatedCase):
     def test_synonyms_formats_and_malformed_file_fail_safe(self) -> None:
         # Top-level list bicimi
         (self.root / "synonyms.json").write_text(
-            json.dumps([["proxy", "cloudflare"], ["kredi", "bakiye"]], ensure_ascii=False),
+            json.dumps([["proxy", "gateway"], ["kredi", "bakiye"]], ensure_ascii=False),
             encoding="utf-8",
         )
         self.assertEqual(len(config.load_synonyms(self.root)), 2)
 
         # Dict mapping bicimi
         (self.root / "synonyms.json").write_text(
-            json.dumps({"proxy": ["cloudflare", "keepalive"]}, ensure_ascii=False),
+            json.dumps({"proxy": ["gateway", "keepalive"]}, ensure_ascii=False),
             encoding="utf-8",
         )
         groups = config.load_synonyms(self.root)
         self.assertEqual(len(groups), 1)
-        self.assertIn("cloudflare", groups[0])
+        self.assertIn("gateway", groups[0])
 
         # Bozuk JSON: arama kirilmaz ([] doner), doctor WARN verir
         (self.root / "synonyms.json").write_text("{bozuk json", encoding="utf-8")
@@ -96,7 +96,7 @@ class OfflineSynonymsSearchTests(IsolatedCase):
         extras = turkish.expand_synonyms("deneme", huge, max_extra=10)
         self.assertEqual(len(extras), 10)
         # Ozel karakterler FTS5 enjeksiyonuna yol acmamali
-        expr = turkish.query_fts_expression('proxy "test"*', [["proxy", 'cloud"flare*']])
+        expr = turkish.query_fts_expression('proxy "test"*', [["proxy", 'gate"way*']])
         self.assertNotIn("*", expr)
 
 
