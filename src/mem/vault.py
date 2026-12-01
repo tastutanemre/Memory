@@ -30,6 +30,7 @@ from .lock import (
 )
 from .search import search_vault, searchable_doc_where
 from .turkish import fold_tr, missing_query_terms
+from . import writelog
 
 __all__ = [
     "DecisionAdvisor",
@@ -53,6 +54,8 @@ __all__ = [
     "record_search_miss",
     "list_search_misses",
     "eval_search_misses",
+    "session_writes",
+    "session_undo_preview",
     "slugify",
 ]
 
@@ -133,18 +136,35 @@ def _backup_dir_for_doc(state_dir: Path, doc_id: str) -> Path:
     return state_dir / "backups" / f"{slugify(stem, 28)}-{digest}"
 
 
+def _normalize_session_tag(session_id: str | None, harness: str) -> str | None:
+    if not session_id or not str(session_id).strip():
+        return None
+    h = slugify(harness or "mcp", 20)
+    sid_full = slugify(str(session_id), len(str(session_id)) + 16)
+    while sid_full.startswith(f"{h}-"):
+        sid_full = sid_full[len(h) + 1 :]
+    if not sid_full or sid_full == h:
+        return h
+    norm_sid = sid_full[:24].rstrip("-")
+    return f"{h}-{norm_sid}"
+
+
 class _Session:
     """Kilit + veritabani baglantisi; yazma yardimcilari. Ic ice kullanilmaz."""
 
-    def __init__(self, ctx: _Ctx, actor: str = "mem"):
+    def __init__(self, ctx: _Ctx, actor: str = "mem", session_id: str | None = None,
+                 harness: str | None = None, project: str | None = None):
         self.ctx = ctx
         self.actor = actor
+        self.harness = slugify(harness or actor or "mem", 20)
+        self.session_tag = _normalize_session_tag(session_id, self.harness)
+        self.project = project
         self._lock = VaultLock(ctx.state_dir / "writer.lock")
         self.conn = None
         self._tx_snapshots: dict[str, bytes | None] | None = None
-        self._tx_snapshots: dict[str, bytes | None] | None = None
         self._tx_dirty: list[str] | None = None
         self._tx_events: list[tuple] | None = None
+        self._tx_writelog: list[dict] | None = None
 
     def __enter__(self):
         self._lock.acquire()
@@ -172,6 +192,7 @@ class _Session:
         self._tx_snapshots = {}
         self._tx_dirty = []
         self._tx_events = []
+        self._tx_writelog = []
         try:
             yield
             if self._tx_events:
@@ -185,6 +206,11 @@ class _Session:
                     raise
                 else:
                     self.conn.execute("RELEASE mem_tx_events")
+            if self._tx_writelog:
+                try:
+                    writelog.append_writelog(self.ctx.state_dir, self._tx_writelog, now=_now())
+                except OSError:
+                    pass
         except BaseException as exc:
             rb_errors: list[str] = []
             try:
@@ -209,6 +235,7 @@ class _Session:
                 self._tx_snapshots = None
                 self._tx_dirty = None
                 self._tx_events = None
+                self._tx_writelog = None
             if rb_errors:
                 exc.add_note("Rollback kismi hatasi: " + "; ".join(rb_errors))
             raise
@@ -216,6 +243,7 @@ class _Session:
             self._tx_snapshots = None
             self._tx_dirty = None
             self._tx_events = None
+            self._tx_writelog = None
 
     def path(self, doc_id: str) -> Path:
         return resolve_in_vault(self.ctx.vault_root, doc_id)
@@ -247,10 +275,31 @@ class _Session:
 
     def write(self, doc_id: str, text: str, action: str, detail: dict | None = None) -> str:
         self.snapshot(doc_id)
+        full = self.path(doc_id)
+        fs_full = _fs_path(full)
+        before_sha = sha256_bytes(Path(fs_full).read_bytes()) if os.path.exists(fs_full) else None
         backup = _backup_dir_for_doc(self.ctx.state_dir, doc_id)
-        sha = atomic_write_text(self.path(doc_id), text, backup_dir=backup)
+        sha = atomic_write_text(full, text, backup_dir=backup)
         self.mark_dirty(doc_id)
         self.record_event(action, doc_id, sha, detail)
+        wrec = {
+            "ts": _iso(_now()),
+            "session": self.session_tag,
+            "harness": self.harness,
+            "actor": self.actor,
+            "project": _doc_project(doc_id, {}) or self.project,
+            "action": action,
+            "doc_id": doc_id,
+            "before_sha256": before_sha,
+            "after_sha256": sha,
+        }
+        if self._tx_writelog is not None:
+            self._tx_writelog.append(wrec)
+        else:
+            try:
+                writelog.append_writelog(self.ctx.state_dir, [wrec], now=_now())
+            except OSError:
+                pass
         return sha
 
     def sync(self) -> dict:
@@ -1667,7 +1716,8 @@ def record_decision(vault_root, project: str | None, title: str, decision: str, 
                     alternatives: str = "", rationale: str = "", supersedes: list[str] | None = None,
                     sources: list[str] | None = None, tags: list[str] | None = None,
                     force: bool = False, state_dir=None, actor: str = "mem",
-                    advisor: DecisionAdvisor | None = None) -> dict:
+                    advisor: DecisionAdvisor | None = None,
+                    session_id: str | None = None, harness: str | None = None) -> dict:
     if not (title or "").strip() or not (decision or "").strip():
         raise VaultError("title ve decision zorunlu.")
     raw_inputs = [title, decision, context, alternatives, rationale] + list(sources or []) + list(tags or [])
@@ -1680,7 +1730,7 @@ def record_decision(vault_root, project: str | None, title: str, decision: str, 
     now = _now()
     use_advisor = not force and advisor is not None and config.can_use_advisor(ctx.profile, ctx.dlp_mode)
     advisor_payload: tuple[dict, list[dict]] | None = None
-    with _Session(ctx, actor) as sess:
+    with _Session(ctx, actor, session_id=session_id, harness=harness) as sess:
         values, cats = _shield_all(sess, raw_inputs)
         title_c, decision_c, context_c, alternatives_c, rationale_c = [v.strip() for v in values[:5]]
         sources_c = values[5 : 5 + n_src]
@@ -1820,7 +1870,8 @@ def _archive_rule(sess: _Session, doc_id: str, old_line: str, note: str, now: da
 
 def add_rule(vault_root, scope: str, rule_text: str = "", reason: str = "", state_dir=None,
              actor: str = "mem", tags: list[str] | None = None,
-             supersedes: str | None = None, remove: bool | str = False) -> dict:
+             supersedes: str | None = None, remove: bool | str = False,
+             session_id: str | None = None, harness: str | None = None) -> dict:
     is_remove = bool(remove.strip()) if isinstance(remove, str) else bool(remove)
     if is_remove:
         if isinstance(remove, str) and (rule_text or "").strip():
@@ -1838,7 +1889,7 @@ def add_rule(vault_root, scope: str, rule_text: str = "", reason: str = "", stat
             raise VaultError(f"Bilinmeyen proje: {scope!r}")
         doc_id = f"projects/{scope}/Kurallar.md"
     now = _now()
-    with _Session(ctx, actor) as sess:
+    with _Session(ctx, actor, session_id=session_id, harness=harness) as sess:
         if is_remove:
             (rq, rsn), cats = _shield_all(sess, [remove_query, reason])
             rsn = " ".join(rsn.split())
@@ -1901,12 +1952,13 @@ def add_rule(vault_root, scope: str, rule_text: str = "", reason: str = "", stat
 
 
 def patch_note(vault_root, path: str, expected_sha256: str, edits: list[dict], state_dir=None,
-               project: str | None = None, actor: str = "mem") -> dict:
+               project: str | None = None, actor: str = "mem",
+               session_id: str | None = None, harness: str | None = None) -> dict:
     if not edits:
         raise VaultError("edits boş olamaz.")
     ctx = _ctx(vault_root, state_dir)
     doc_id = _check_note_path(path)
-    with _Session(ctx, actor) as sess:
+    with _Session(ctx, actor, session_id=session_id, harness=harness) as sess:
         full = sess.path(doc_id)
         if not full.is_file():
             raise VaultError(f"Not bulunamadı: {doc_id}")
@@ -2287,7 +2339,7 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
     ctx = _ctx(root, state_dir)
     now = _now()
     harness = slugify(harness or "mcp", 20)
-    with _Session(ctx, f"{harness}") as sess:
+    with _Session(ctx, f"{harness}", project=slug) as sess:
         raw_open = list(open_threads or [])
         raw_refs = list(refs or [])
         raw_close = list(close_threads or [])
@@ -2325,6 +2377,7 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
             tag = None
         event_hash = sha256_bytes(key.encode("utf-8"))
         tag = tag or f"{harness}-{event_hash[:8]}"
+        sess.session_tag = tag
 
         # Tum yazmalardan ONCE acik konu guncellemesini ve close_threads secicilerini dogrula.
         thread_plan = None
@@ -2971,3 +3024,287 @@ def eval_search_misses(
         conn.close()
 
     return {"misses": miss_summary, "holdout": holdout_summary}
+
+
+# ---------------------------------------------------------------- oturum yazim dokumu & geri alma onizlemesi
+
+
+def _doc_visible_in_scope(doc_id: str, rec_project: str | None, scope_project: str | None) -> bool:
+    if scope_project is None:
+        return True
+    if doc_id.startswith(f"projects/{scope_project}/"):
+        return True
+    if doc_id.startswith("knowledge/") or doc_id in ("Core.md", "Kurallar.md"):
+        return True
+    if doc_id.startswith("receipts/"):
+        return rec_project == scope_project
+    return False
+
+
+def _match_session_row(row: dict, session_id: str, harness: str | None) -> bool:
+    r_sess = row.get("session")
+    if not r_sess:
+        return False
+    r_har = row.get("harness") or row.get("actor") or "mcp"
+    if harness:
+        h = slugify(harness, 20)
+        if r_har != h:
+            return False
+        want = _normalize_session_tag(session_id, h)
+        return r_sess == want or r_sess == session_id.strip()
+    raw_s = session_id.strip()
+    if r_sess == raw_s:
+        return True
+    want_for_row = _normalize_session_tag(raw_s, r_har)
+    return r_sess == want_for_row
+
+
+def _current_file_sha(root: Path, doc_id: str) -> str | None:
+    try:
+        full = resolve_in_vault(root, doc_id)
+        fs_full = _fs_path(full)
+        if not os.path.isfile(fs_full):
+            return None
+        return sha256_bytes(Path(fs_full).read_bytes())
+    except (OSError, PathTraversalError):
+        return None
+
+
+def _analyze_session_note(
+    root: Path,
+    state_dir: Path,
+    doc_id: str,
+    all_doc_rows: list[dict],
+    target_session: str,
+    target_harness: str,
+) -> dict:
+    """Bir oturumun tek bir not uzerindeki degisikliklerini ve salt-okuma geri alma durumunu cozumler."""
+    def _is_own(r: dict) -> bool:
+        return r.get("session") == target_session and (r.get("harness") or r.get("actor")) == target_harness
+
+    own_indices = [i for i, r in enumerate(all_doc_rows) if _is_own(r)]
+    first_own = all_doc_rows[own_indices[0]]
+    last_own = all_doc_rows[own_indices[-1]]
+    current_sha = _current_file_sha(root, doc_id)
+
+    later_rows = all_doc_rows[own_indices[-1] + 1 :]
+    later_writers: list[str] = []
+    for lr in later_rows:
+        if not _is_own(lr):
+            label = lr.get("session") or f"{lr.get('harness') or lr.get('actor') or 'unknown'} (oturumsuz)"
+            if label not in later_writers:
+                later_writers.append(label)
+
+    modified_by_other = bool(later_writers)
+    modified_externally = (
+        not modified_by_other and current_sha is not None and current_sha != last_own.get("after_sha256")
+    )
+    if modified_externally:
+        later_writers.append("external")
+
+    # Son kendi yazimdan geriye kesintisiz zinciri izle (arada baska yazici yoksa oturumun ilk before_sha256'sina iner)
+    chain_writes = 1
+    target_sha = last_own.get("before_sha256")
+    chain_break = False
+    for idx in range(own_indices[-1] - 1, -1, -1):
+        r = all_doc_rows[idx]
+        if not _is_own(r) or r.get("after_sha256") != target_sha:
+            if any(_is_own(earlier) for earlier in all_doc_rows[: idx + 1]):
+                chain_break = True
+            break
+        chain_writes += 1
+        target_sha = r.get("before_sha256")
+
+    backup_path = (
+        writelog.find_backup_for_sha(state_dir, _backup_dir_for_doc(state_dir, doc_id), target_sha)
+        if target_sha is not None
+        else None
+    )
+    backup_available = backup_path is not None
+
+    if modified_by_other:
+        action = "skip"
+        reason_code = "modified_by_other_session"
+        reason = f"Sonradan başka oturum/ajan değiştirdi ({', '.join(later_writers)}); kör geri alma güvensiz."
+    elif current_sha is None:
+        action = "skip"
+        reason_code = "note_deleted"
+        reason = "Not diskten silinmiş."
+    elif modified_externally:
+        action = "skip"
+        reason_code = "modified_externally"
+        reason = "Oturumdan sonra dosya dışarıdan değiştirilmiş; kör geri alma güvensiz."
+    elif target_sha is None:
+        action = "skip"
+        reason_code = "created_by_session"
+        reason = "Not bu oturumda yeni oluşturuldu; geri dönülecek önceki sürüm yok."
+    elif target_sha == current_sha:
+        action = "already_at_target"
+        reason_code = "already_at_target"
+        reason = "Dosya zaten hedef önceki sürümle aynı."
+    elif backup_available:
+        action = "candidate"
+        reason_code = "backup_verified"
+        reason = "Bayt-birebir yedek doğrulandı; güvenli geri alma adayı (dosyaya dokunulmadı)."
+    else:
+        action = "skip"
+        reason_code = "missing_backup"
+        reason = "Önceki sürümün bayt-birebir yedeği bulunamadı."
+
+    out = {
+        "doc_id": doc_id,
+        "session": target_session,
+        "harness": target_harness,
+        "writes": len(own_indices),
+        "chain_writes": chain_writes,
+        "first_ts": first_own.get("ts"),
+        "last_ts": last_own.get("ts"),
+        "actions": sorted({r.get("action") or "" for r in all_doc_rows if _is_own(r)} - {""}),
+        "before_sha256": target_sha,
+        "after_sha256": last_own.get("after_sha256"),
+        "current_sha256": current_sha,
+        "modified_after": modified_by_other or modified_externally,
+        "later_writers": later_writers,
+        "backup_available": backup_available,
+        "backup_path": backup_path,
+        "undo_action": action,
+        "reason_code": reason_code,
+        "reason": reason,
+    }
+    if chain_break:
+        out["chain_break"] = True
+    return out
+
+
+def session_writes(
+    vault_root,
+    session_id: str | None = None,
+    harness: str | None = None,
+    project: str | None = None,
+    limit: int = 50,
+    state_dir=None,
+) -> dict:
+    """state_dir/writelog.jsonl uzerinden oturumda degisen notlari salt-okuma raporlar."""
+    ctx = _ctx(vault_root, state_dir)
+    all_rows = writelog.load_writelog(ctx.state_dir, now=_now())
+    visible_rows = [r for r in all_rows if _doc_visible_in_scope(r["doc_id"], r.get("project"), project)]
+
+    if not (session_id and str(session_id).strip()):
+        # Oturum verilmediyse son oturum ozetlerini listele
+        by_sess: dict[tuple[str, str], dict] = {}
+        for r in visible_rows:
+            s_tag = r.get("session")
+            if not s_tag:
+                continue
+            h_tag = r.get("harness") or r.get("actor") or "mcp"
+            if harness and h_tag != slugify(harness, 20):
+                continue
+            key = (s_tag, h_tag)
+            rec = by_sess.get(key)
+            if rec is None:
+                rec = {"session": s_tag, "harness": h_tag, "writes": 0, "docs": set(), "last_ts": r.get("ts") or ""}
+                by_sess[key] = rec
+            rec["writes"] += 1
+            rec["docs"].add(r["doc_id"])
+            if (r.get("ts") or "") > rec["last_ts"]:
+                rec["last_ts"] = r.get("ts") or ""
+        sessions = sorted(by_sess.values(), key=lambda x: x["last_ts"], reverse=True)[: max(1, int(limit))]
+        return {
+            "status": "ok",
+            "retention_days": writelog.WRITELOG_RETENTION_DAYS,
+            "project": project,
+            "sessions": [
+                {
+                    "session": s["session"],
+                    "harness": s["harness"],
+                    "writes": s["writes"],
+                    "note_count": len(s["docs"]),
+                    "last_ts": s["last_ts"],
+                }
+                for s in sessions
+            ],
+        }
+
+    matched = [r for r in visible_rows if _match_session_row(r, str(session_id), harness)]
+    pairs = sorted({(r["session"], r.get("harness") or r.get("actor") or "mcp") for r in matched})
+    if not pairs:
+        return {
+            "status": "ok",
+            "retention_days": writelog.WRITELOG_RETENTION_DAYS,
+            "project": project,
+            "session": str(session_id),
+            "harness": slugify(harness, 20) if harness else None,
+            "notes": [],
+        }
+
+    by_doc: dict[str, list[dict]] = {}
+    for r in all_rows:
+        by_doc.setdefault(r["doc_id"], []).append(r)
+
+    notes: list[dict] = []
+    for s_tag, h_tag in pairs:
+        doc_ids = sorted({r["doc_id"] for r in matched if r["session"] == s_tag and (r.get("harness") or r.get("actor") or "mcp") == h_tag})
+        for doc_id in doc_ids:
+            notes.append(_analyze_session_note(ctx.vault_root, ctx.state_dir, doc_id, by_doc[doc_id], s_tag, h_tag))
+    return {
+        "status": "ok",
+        "retention_days": writelog.WRITELOG_RETENTION_DAYS,
+        "project": project,
+        "session": pairs[0][0] if len(pairs) == 1 else str(session_id),
+        "harness": pairs[0][1] if len(pairs) == 1 else None,
+        "matched_sessions": [{"session": s, "harness": h} for s, h in pairs],
+        "notes": notes[: max(1, int(limit))],
+    }
+
+
+def session_undo_preview(
+    vault_root,
+    session_id: str,
+    harness: str | None = None,
+    project: str | None = None,
+    state_dir=None,
+) -> dict:
+    """Belirtilen oturum icin salt-okuma geri alma plani uretir; hicbir dosyaya dokunmaz."""
+    if not session_id or not str(session_id).strip():
+        raise ValueError("session_id zorunludur.")
+    ctx = _ctx(vault_root, state_dir)
+    all_rows = writelog.load_writelog(ctx.state_dir, now=_now())
+    visible_rows = [r for r in all_rows if _doc_visible_in_scope(r["doc_id"], r.get("project"), project)]
+    matched = [r for r in visible_rows if _match_session_row(r, str(session_id), harness)]
+    pairs = sorted({(r["session"], r.get("harness") or r.get("actor") or "mcp") for r in matched})
+    if len(pairs) > 1:
+        labels = ", ".join(f"{s} ({h})" for s, h in pairs)
+        raise ValueError(f"Bu oturum kimliği birden fazla istemcide geçiyor ({labels}); --harness / harness belirtin.")
+    if not pairs:
+        return {
+            "status": "ok",
+            "applied": False,
+            "retention_days": writelog.WRITELOG_RETENTION_DAYS,
+            "project": project,
+            "session": str(session_id),
+            "harness": slugify(harness, 20) if harness else None,
+            "notes": [],
+            "summary": {"candidates": 0, "skipped": 0, "already_at_target": 0},
+        }
+
+    s_tag, h_tag = pairs[0]
+    by_doc: dict[str, list[dict]] = {}
+    for r in all_rows:
+        by_doc.setdefault(r["doc_id"], []).append(r)
+
+    doc_ids = sorted({r["doc_id"] for r in matched})
+    notes = [_analyze_session_note(ctx.vault_root, ctx.state_dir, doc_id, by_doc[doc_id], s_tag, h_tag) for doc_id in doc_ids]
+    return {
+        "status": "ok",
+        "applied": False,
+        "retention_days": writelog.WRITELOG_RETENTION_DAYS,
+        "project": project,
+        "session": s_tag,
+        "harness": h_tag,
+        "notes": notes,
+        "summary": {
+            "candidates": sum(1 for n in notes if n["undo_action"] == "candidate"),
+            "skipped": sum(1 for n in notes if n["undo_action"] == "skip"),
+            "already_at_target": sum(1 for n in notes if n["undo_action"] == "already_at_target"),
+        },
+    }

@@ -104,7 +104,7 @@ def cmd_decide(args) -> int:
         root, None if args.shared else scope["project"], args.title, args.decision, context=args.context or "",
         alternatives=args.alternatives or "", rationale=args.rationale or "", supersedes=args.supersedes,
         sources=args.source, tags=args.tag, force=args.force, state_dir=sd, actor="cli",
-        advisor=advisor)
+        advisor=advisor, session_id=args.session, harness=args.harness)
     if res["status"] == "advisor_warning":
         warn_lines = "\n".join(f"  - {w}" for w in res["warnings"])
         _out(args, res, f"DANIŞMAN UYARISI: {res['message']}\n{warn_lines}\nMevcut: {res.get('existing') or '-'}")
@@ -126,7 +126,8 @@ def cmd_rule(args) -> int:
     if scope["scope"] == "project" and rscope not in ("global", scope["project"]):
         raise vault.VaultError(f"Bu çalışma alanı '{scope['project']}' projesine ait; '{rscope}' kapsamına yazılamaz.")
     res = vault.add_rule(root, rscope, args.rule, args.reason or "", state_dir=sd, actor="cli",
-                         tags=args.tag, supersedes=args.supersedes, remove=args.remove)
+                         tags=args.tag, supersedes=args.supersedes, remove=args.remove,
+                         session_id=args.session, harness=args.harness)
     if res["status"] == "removed":
         _out(args, res, f"Kural kaldırıldı: {res['path']}\n{res['removed_line']}")
     else:
@@ -282,8 +283,57 @@ def cmd_patch(args) -> int:
     if scope["status"] != "ok":
         return _unregistered(args, scope)
     res = vault.patch_note(root, args.path, args.sha256, [{"old": args.old, "new": args.new}], state_dir=sd,
-                           project=scope["project"], actor="cli")
+                           project=scope["project"], actor="cli",
+                           session_id=args.session, harness=args.harness)
     _out(args, res, f"Yamalandı: {res['path']}\nYeni sha256: {res['sha256']}")
+    return EXIT_OK
+
+
+def cmd_session_writes(args) -> int:
+    root, sd = _vault_ctx(args)
+    scope = _scope_or_exit(args, root)
+    if scope["status"] != "ok":
+        return _unregistered(args, scope)
+    res = vault.session_writes(
+        root, session_id=args.session, harness=args.harness,
+        project=scope["project"], limit=args.limit, state_dir=sd,
+    )
+    if "sessions" in res:
+        lines = [
+            f"{s['session']} ({s['harness']}): {s['note_count']} not, {s['writes']} yazım — son={s['last_ts']}"
+            for s in res["sessions"]
+        ]
+        _out(args, res, "\n".join(lines) or "(kayıtlı oturum yazımı yok)")
+    else:
+        lines = []
+        for n in res["notes"]:
+            flags = []
+            flags.append("yedek=VAR" if n["backup_available"] else "yedek=YOK")
+            if n["modified_after"]:
+                flags.append(f"sonradan değişti ({', '.join(n['later_writers'])})")
+            lines.append(f"- {n['doc_id']} [{n['undo_action']}] ({', '.join(flags)}) — {n['reason']}")
+        _out(args, res, "\n".join(lines) or "(bu oturumda kayıtlı yazım yok)")
+    return EXIT_OK
+
+
+def cmd_session_undo(args) -> int:
+    root, sd = _vault_ctx(args)
+    scope = _scope_or_exit(args, root)
+    if scope["status"] != "ok":
+        return _unregistered(args, scope)
+    res = vault.session_undo_preview(
+        root, args.session, harness=args.harness,
+        project=scope["project"], state_dir=sd,
+    )
+    sm = res["summary"]
+    lines = [
+        f"Geri alma önizlemesi (salt okuma, dosyaya dokunulmadı): oturum={res['session']} "
+        f"(aday={sm['candidates']}, atlanan={sm['skipped']}, zaten hedefte={sm['already_at_target']})"
+    ]
+    for n in res["notes"]:
+        b_info = f", yedek={n['backup_path']}" if n["backup_path"] else ""
+        lines.append(f"- [{n['undo_action']}] {n['doc_id']} — {n['reason']}{b_info}")
+    _out(args, res, "\n".join(lines))
     return EXIT_OK
 
 
@@ -816,6 +866,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tag", action="append")
     s.add_argument("--force", action="store_true")
     s.add_argument("--shared", action="store_true", help="karar projeye değil knowledge/kararlar/ altına yazılır")
+    s.add_argument("--session", help="yazımı oturum kimliğine bağla")
+    s.add_argument("--harness", default="cli")
     s.set_defaults(func=cmd_decide)
 
     s = sub.add_parser("rule", parents=[common, scoped], help="kural ekle, güncelle veya kaldır")
@@ -825,6 +877,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--tag", action="append", help="kural etiketi (tekrarlanabilir; genel kuralları projeye göre filtreler)")
     s.add_argument("--supersedes", help="yerine geçilecek mevcut kural metni (arşive taşınır)")
     s.add_argument("--remove", action="store_true", help="verilen rule metniyle eşleşen mevcut kuralı kaldırıp arşive taşır")
+    s.add_argument("--session", help="yazımı oturum kimliğine bağla")
+    s.add_argument("--harness", default="cli")
     s.set_defaults(func=cmd_rule)
 
     s = sub.add_parser("search", parents=[common, scoped, advisor_opt], help="hafızada ara")
@@ -870,7 +924,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--sha256", required=True)
     s.add_argument("--old", required=True)
     s.add_argument("--new", required=True)
+    s.add_argument("--session", help="yazımı oturum kimliğine bağla")
+    s.add_argument("--harness", default="cli")
     s.set_defaults(func=cmd_patch)
+
+    s = sub.add_parser("session-writes", parents=[common, scoped],
+                       help="oturumda değişen notları, yedek durumunu ve sonraki yazıcıları salt okunur listele")
+    s.add_argument("--session", help="oturum kimliği (verilmezse son oturumları özetler)")
+    s.add_argument("--harness", help="istemci/harness süzgeci")
+    s.add_argument("--limit", type=int, default=50)
+    s.set_defaults(func=cmd_session_writes)
+
+    s = sub.add_parser("session-undo", parents=[common, scoped],
+                       help="belirtilen oturum için salt okunur geri alma planı (önizleme; dosyaya dokunmaz)")
+    s.add_argument("--session", required=True, help="oturum kimliği")
+    s.add_argument("--harness", help="istemci/harness kimliği (birden fazla istemcide aynı kimlik varsa zorunlu)")
+    s.set_defaults(func=cmd_session_undo)
 
     s = sub.add_parser("sync", parents=[common], help="indeksi eşitle")
     s.set_defaults(func=cmd_sync)

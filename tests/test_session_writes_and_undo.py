@@ -1,0 +1,210 @@
+"""PR #18: Oturum yazim dokumu (state_dir/writelog.jsonl) ve salt-okuma geri alma onizlemesi."""
+
+from __future__ import annotations
+
+import contextlib
+from datetime import datetime, timedelta
+import io
+import json
+import shutil
+import unittest
+
+from _helpers import IsolatedCase
+from mem import cli, lock, mcp_server, vault, writelog
+
+
+class SessionWritesAndUndoTests(IsolatedCase):
+    def _cli_json(self, *argv: str, expect: int = 0) -> dict:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli.main(list(argv))
+        self.assertEqual(code, expect, f"CLI exit={code} for {argv}: {buf.getvalue()}")
+        return json.loads(buf.getvalue())
+
+    def test_astra_acceptance_three_notes_and_index_rebuild_survival(self):
+        v, s = self.make_vault("personal")
+        repo = self.make_repo("svc-demo")
+        vault.register_project(v, "svc-demo", [str(repo)], state_dir=s)
+
+        # Prepare 3 existing notes before Session A
+        d_clean = vault.record_decision(v, "svc-demo", "Önbellek TTL", "Redis anahtarları 15 dakika tutulacak", state_dir=s)["path"]
+        d_stolen = vault.record_decision(v, "svc-demo", "Kuyruk Limiti", "İşçi kuyruğu en fazla 8 paralel görev alır", state_dir=s)["path"]
+        d_nobak = vault.record_decision(v, "svc-demo", "İzleme Aralığı", "Sağlık kontrolü her 30 saniyede bir çalışır", state_dir=s)["path"]
+
+        # Session A modifies all 3 notes
+        for doc_id, old, new in (
+            (d_clean, "Redis anahtarları 15 dakika tutulacak", "Oturum A güncellemesi 1"),
+            (d_stolen, "İşçi kuyruğu en fazla 8 paralel görev alır", "Oturum A güncellemesi 2"),
+            (d_nobak, "Sağlık kontrolü her 30 saniyede bir çalışır", "Oturum A güncellemesi 3"),
+        ):
+            cur_sha = vault.read_note(v, doc_id, project="svc-demo", state_dir=s)["sha256"]
+            vault.patch_note(
+                v, doc_id, cur_sha, [{"old": old, "new": new}],
+                project="svc-demo", state_dir=s, actor="claude", session_id="oturum-a", harness="claude",
+            )
+
+        # Session B modifies d_stolen AFTER Session A
+        sha_stolen = vault.read_note(v, d_stolen, project="svc-demo", state_dir=s)["sha256"]
+        vault.patch_note(
+            v, d_stolen, sha_stolen, [{"old": "Oturum A güncellemesi 2", "new": "Oturum B üzerine yazdı"}],
+            project="svc-demo", state_dir=s, actor="codex", session_id="oturum-b", harness="codex",
+        )
+
+        # Delete backup directory for d_nobak to simulate missing backup
+        bdir_nobak = vault._backup_dir_for_doc(s, d_nobak)
+        if bdir_nobak.exists():
+            shutil.rmtree(bdir_nobak)
+
+        # Snapshot raw bytes of all 3 files BEFORE preview
+        before_bytes = {p: (v / p).read_bytes() for p in (d_clean, d_stolen, d_nobak)}
+
+        # Run read-only undo preview
+        plan = vault.session_undo_preview(v, "oturum-a", harness="claude", project="svc-demo", state_dir=s)
+        self.assertFalse(plan["applied"])
+        self.assertEqual(plan["session"], "claude-oturum-a")
+        self.assertEqual(plan["summary"], {"candidates": 1, "skipped": 2, "already_at_target": 0})
+
+        by_doc = {n["doc_id"]: n for n in plan["notes"]}
+        self.assertEqual(by_doc[d_clean]["undo_action"], "candidate")
+        self.assertTrue(by_doc[d_clean]["backup_available"])
+        self.assertFalse(by_doc[d_clean]["modified_after"])
+        self.assertIsNotNone(by_doc[d_clean]["backup_path"])
+
+        self.assertEqual(by_doc[d_stolen]["undo_action"], "skip")
+        self.assertEqual(by_doc[d_stolen]["reason_code"], "modified_by_other_session")
+        self.assertTrue(by_doc[d_stolen]["modified_after"])
+        self.assertIn("codex-oturum-b", by_doc[d_stolen]["later_writers"])
+
+        self.assertEqual(by_doc[d_nobak]["undo_action"], "skip")
+        self.assertEqual(by_doc[d_nobak]["reason_code"], "missing_backup")
+        self.assertFalse(by_doc[d_nobak]["backup_available"])
+
+        # Files MUST be byte-identical after preview
+        for p, raw in before_bytes.items():
+            self.assertEqual((v / p).read_bytes(), raw)
+
+        # Delete SQLite index completely and rebuild via sync_index -> writelog MUST survive!
+        for fname in ("index.sqlite3", "index.sqlite3-wal", "index.sqlite3-shm"):
+            fp = s / fname
+            if fp.exists():
+                fp.unlink()
+        vault.sync_index(v, s)
+
+        plan_after = vault.session_undo_preview(v, "oturum-a", harness="claude", project="svc-demo", state_dir=s)
+        self.assertEqual(plan_after["summary"], {"candidates": 1, "skipped": 2, "already_at_target": 0})
+        by_doc2 = {n["doc_id"]: n for n in plan_after["notes"]}
+        self.assertEqual(by_doc2[d_clean]["undo_action"], "candidate")
+        self.assertEqual(by_doc2[d_stolen]["reason_code"], "modified_by_other_session")
+        self.assertEqual(by_doc2[d_nobak]["reason_code"], "missing_backup")
+
+    def test_external_edit_created_note_and_multi_write_chain(self):
+        v, s = self.make_vault("personal")
+        repo = self.make_repo("svc-chain")
+        vault.register_project(v, "svc-chain", [str(repo)], state_dir=s)
+
+        # Existing note patched TWICE by the same session -> chain resolves back to original pre-session sha
+        d_chain = vault.record_decision(v, "svc-chain", "Zincir Notu", "Sürüm 0", state_dir=s)["path"]
+        orig_sha = lock.sha256_bytes((v / d_chain).read_bytes())
+
+        sha1 = vault.patch_note(
+            v, d_chain, orig_sha, [{"old": "Sürüm 0", "new": "Sürüm 1"}],
+            project="svc-chain", state_dir=s, actor="claude", session_id="s-chain", harness="claude",
+        )["sha256"]
+        vault.patch_note(
+            v, d_chain, sha1, [{"old": "Sürüm 1", "new": "Sürüm 2"}],
+            project="svc-chain", state_dir=s, actor="claude", session_id="s-chain", harness="claude",
+        )
+
+        # New decision created by the same session -> created_by_session (skip)
+        d_new = vault.record_decision(
+            v, "svc-chain", "Yeni Karar", "Oturumda doğdu",
+            state_dir=s, actor="claude", session_id="s-chain", harness="claude",
+        )["path"]
+
+        # Another note modified externally after session write -> modified_externally (skip)
+        d_ext = vault.record_decision(v, "svc-chain", "Dış Değişiklik", "İlk hal", state_dir=s)["path"]
+        sha_ext = lock.sha256_bytes((v / d_ext).read_bytes())
+        vault.patch_note(
+            v, d_ext, sha_ext, [{"old": "İlk hal", "new": "Oturum hali"}],
+            project="svc-chain", state_dir=s, actor="claude", session_id="s-chain", harness="claude",
+        )
+        (v / d_ext).write_text((v / d_ext).read_text(encoding="utf-8") + "\nElle eklenen satır.\n", encoding="utf-8")
+
+        plan = vault.session_undo_preview(v, "s-chain", harness="claude", project="svc-chain", state_dir=s)
+        by_doc = {n["doc_id"]: n for n in plan["notes"]}
+        self.assertEqual(by_doc[d_chain]["undo_action"], "candidate")
+        self.assertEqual(by_doc[d_chain]["writes"], 2)
+        self.assertEqual(by_doc[d_chain]["before_sha256"], orig_sha)
+
+        self.assertEqual(by_doc[d_new]["undo_action"], "skip")
+        self.assertEqual(by_doc[d_new]["reason_code"], "created_by_session")
+
+        self.assertEqual(by_doc[d_ext]["undo_action"], "skip")
+        self.assertEqual(by_doc[d_ext]["reason_code"], "modified_externally")
+        self.assertIn("external", by_doc[d_ext]["later_writers"])
+
+    def test_scope_isolation_ambiguous_harness_cli_mcp_and_retention(self):
+        v, s = self.make_vault("personal")
+        repo_a = self.make_repo("iso-a")
+        repo_b = self.make_repo("iso-b")
+        vault.register_project(v, "iso-a", [str(repo_a)], state_dir=s)
+        vault.register_project(v, "iso-b", [str(repo_b)], state_dir=s)
+
+        # Write in iso-a and iso-b under the same raw session_id across two harnesses
+        vault.finish_session(v, "iso-a", "A oturumu", session_id="ortak", harness="claude", state_dir=s)
+        vault.finish_session(v, "iso-a", "A codex oturumu", session_id="ortak", harness="codex", state_dir=s)
+        vault.finish_session(v, "iso-b", "B gizli oturumu", session_id="ortak", harness="claude", state_dir=s)
+
+        # Scope isolation: iso-a MUST NOT see iso-b notes or receipts
+        w_a = vault.session_writes(v, session_id="ortak", harness="claude", project="iso-a", state_dir=s)
+        self.assertTrue(w_a["notes"])
+        self.assertTrue(all(not n["doc_id"].startswith("projects/iso-b/") for n in w_a["notes"]))
+        # Receipts in w_a must belong to iso-a (only 1 receipt for claude-ortak in iso-a)
+        rec_notes = [n for n in w_a["notes"] if n["doc_id"].startswith("receipts/")]
+        self.assertEqual(len(rec_notes), 1)
+
+        # Ambiguous raw session_id across claude & codex without harness raises ValueError on undo preview
+        with self.assertRaises(ValueError):
+            vault.session_undo_preview(v, "ortak", project="iso-a", state_dir=s)
+
+        # CLI session-writes (listing + filtered) and session-undo
+        cli_list = self._cli_json("session-writes", "--profile", "personal", "--cwd", str(repo_a), "--json")
+        self.assertGreaterEqual(len(cli_list["sessions"]), 2)
+        cli_undo = self._cli_json(
+            "session-undo", "--session", "ortak", "--harness", "claude",
+            "--profile", "personal", "--cwd", str(repo_a), "--json",
+        )
+        self.assertFalse(cli_undo["applied"])
+        self.assertEqual(cli_undo["session"], "claude-ortak")
+
+        # MCP memory_session_writes & memory_session_undo
+        srv = mcp_server.McpServer(v, state_dir=s, default_cwd=str(repo_a))
+        r_w = srv.call_tool("memory_session_writes", {"cwd": str(repo_a), "session_id": "ortak", "harness": "claude"})
+        self.assertFalse(r_w.get("isError", False))
+        self.assertEqual(json.loads(r_w["content"][0]["text"])["session"], "claude-ortak")
+
+        r_u = srv.call_tool("memory_session_undo", {"cwd": str(repo_a), "session_id": "ortak", "harness": "claude"})
+        self.assertFalse(r_u.get("isError", False))
+        self.assertFalse(json.loads(r_u["content"][0]["text"])["applied"])
+
+        # 30-day retention pruning + corrupt JSONL line resilience
+        old_ts = (datetime.now() - timedelta(days=45)).isoformat(timespec="seconds")
+        fresh_ts = datetime.now().isoformat(timespec="seconds")
+        wpath = writelog.writelog_path(s)
+        wpath.write_text(
+            json.dumps({"ts": old_ts, "session": "claude-eski", "harness": "claude", "doc_id": "Core.md"}) + "\n"
+            + "{bozuk-json\n"
+            + json.dumps({"ts": fresh_ts, "session": "claude-taze", "harness": "claude", "doc_id": "Core.md"}) + "\n",
+            encoding="utf-8",
+        )
+        loaded = writelog.load_writelog(s)
+        self.assertEqual([r["session"] for r in loaded], ["claude-taze"])
+        # Appending a new entry prunes old + corrupt rows atomically
+        writelog.append_writelog(s, [{"ts": fresh_ts, "session": "claude-yeni", "harness": "claude", "doc_id": "Core.md"}])
+        raw_lines = [ln for ln in wpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(raw_lines), 2)
+        self.assertEqual([json.loads(ln)["session"] for ln in raw_lines], ["claude-taze", "claude-yeni"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -350,6 +350,11 @@ Anlamlı bir iş tamamlandığında oturum makbuzu (`receipts/YYYY-MM/<hash>.md`
 - **Parametreler:** `summary` *(zorunlu)*, `cwd`, `add_threads` *(string listesi — yalnız ekler; önerilen)*, `open_threads` *(string listesi — kendi listesini baştan yazar)*, `close_threads` *(string listesi — `t:<id>` veya tam metin)*, `threads_mode` *(`'merge'` varsayılan | `'replace'`)*, `refs` *(string listesi)*, `session_id` *(string)*, `harness` *(string — sunucuda `--harness` yapılandırılmışsa sunucu kimliği her zaman önceliklidir)*.
 - **Atomik Ön Doğrulama:** `close_threads` içinde belirsiz (birden fazla maddeyle eşleşen) bir seçici varsa hiçbir makbuz, oturum kartı veya arşiv yazılmadan önce `VaultError` döner.
 
+### `memory_session_writes` ve `memory_session_undo` (Salt Okunur)
+Bir oturumun hangi notları değiştirdiğini ve geri alma önizlemesini dosyalara dokunmadan raporlar (`state_dir/writelog.jsonl`, 30 gün saklama; `index.sqlite3` silinip yeniden kurulsa da korunur).
+- **`memory_session_writes`:** `cwd`, isteğe bağlı `session_id`, `harness`, `limit`, `project`. Oturum verilmezse son oturumları özetler; verilirse her notun yedek durumunu ve sonradan başka oturum/dış değişiklik olup olmadığını gösterir.
+- **`memory_session_undo`:** `cwd`, `session_id` *(zorunlu)*, isteğe bağlı `harness`, `project`. Yalnız geri alma planı üretir (`applied: false`), hiçbir dosyaya dokunmaz.
+
 ### Hazır MCP Prompt'ları
 `prompts/list` ve `prompts/get` destekleyen istemcilerde (ör. Devin `/mcp__mem__*`, Claude):
 - **`start`** (`task`): Oturumu `memory_bootstrap` ile başlatır.
@@ -385,8 +390,10 @@ python mem.py rule "Tüm API uçları şema doğrulaması kullanmalı" --scope g
 python mem.py rule "Eski geçici kural" --scope global --remove
 python mem.py patch projects/order-service/Order-Service.md --cwd /dev/order-service --sha256 <mevcut_sha256> --old "eski" --new "yeni"
 
-# Oturum kapatma ve bakım
+# Oturum kapatma, yazım dökümü ve bakım
 python mem.py finish --cwd /dev/order-service --summary "İade akışı tamamlandı" --thread "Yük testi yapılacak" --close-thread t:a1b2c3 --session oturum-01 --harness cli
+python mem.py session-writes --cwd /dev/order-service [--session oturum-01] [--harness cli]
+python mem.py session-undo --cwd /dev/order-service --session oturum-01 [--harness cli]
 python mem.py compact --profile personal --days 14 [--project order-service] [--dry-run]
 python mem.py sync --profile personal
 
