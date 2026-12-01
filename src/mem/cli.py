@@ -157,7 +157,9 @@ def cmd_read(args) -> int:
         heading=args.heading, start_line=args.start_line, end_line=args.end_line,
     )
     if res.get("partial"):
-        hdr = f"sha256: {res['sha256']} (satır {res['start_line']}-{res['end_line']})"
+        ranges = res.get("ranges") or [[res["start_line"], res["end_line"]]]
+        rng_str = ", ".join(f"{a}-{b}" for a, b in ranges)
+        hdr = f"sha256: {res['sha256']} (satır {rng_str})"
         if res.get("heading"):
             hdr += f" · {res['heading']}"
         _out(args, res, f"{hdr}\n\n{res['section']}")

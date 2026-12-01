@@ -164,6 +164,43 @@ class ReadSectionAndLinesTests(IsolatedCase):
         self.assertIn("Arka plan işleri kuyruktan yürür.", buf.getvalue())
         self.assertNotIn("Ana önbellek katmanı", buf.getvalue())
 
+    def test_edge_cases_double_space_heading_duplicate_spans_and_trailing_newline(self) -> None:
+        rel = "projects/alpha/Sinirlar.md"
+        (self.root / rel).write_text(
+            "# Ana  Başlık\n\n"
+            "## Notlar\n"
+            "İlk notlar bölümü.\n\n"
+            "## Aradaki Bölüm\n"
+            "İlgisiz ara içerik.\n\n"
+            "## Notlar\n"
+            "İkinci notlar bölümü.\n",
+            encoding="utf-8",
+        )
+        vault.sync_index(self.root, self.state)
+
+        # 1) Cift bosluklu baslik ham heading_path ile de tek boslukla da eslesmeli
+        r_raw = vault.read_note(self.root, rel, project="alpha", heading="Ana  Başlık > Aradaki Bölüm")
+        self.assertIn("İlgisiz ara içerik.", r_raw["section"])
+        r_norm = vault.read_note(self.root, rel, project="alpha", heading="Ana Başlık > Aradaki Bölüm")
+        self.assertIn("İlgisiz ara içerik.", r_norm["section"])
+
+        # 2) Ayni baslik iki kez gectiginde aradaki ilgisiz satirlar ranges'a girmemeli
+        dup = vault.read_note(self.root, rel, project="alpha", heading="Ana  Başlık > Notlar")
+        self.assertEqual(len(dup["ranges"]), 2)
+        self.assertEqual(dup["ranges"], [[3, 4], [9, 10]])
+        self.assertNotIn("start_line", dup)
+        self.assertNotIn("end_line", dup)
+        self.assertIn("İlk notlar bölümü.", dup["section"])
+        self.assertIn("İkinci notlar bölümü.", dup["section"])
+        self.assertNotIn("İlgisiz ara içerik.", dup["section"])
+
+        # 3) Sonunda newline olan 10 satirlik dosyada 11. satir reddedilmeli
+        r10 = vault.read_note(self.root, rel, project="alpha", start_line=10, end_line=10)
+        self.assertEqual(r10["section"], "İkinci notlar bölümü.")
+        self.assertEqual(r10["total_lines"], 10)
+        with self.assertRaises(VaultError):
+            vault.read_note(self.root, rel, project="alpha", start_line=11)
+
 
 if __name__ == "__main__":
     unittest.main()

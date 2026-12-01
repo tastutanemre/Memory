@@ -679,22 +679,48 @@ def _assert_access(doc_id: str, meta: dict, project: str | None) -> None:
 
 
 def _match_sections(sections: list[dict], heading: str) -> list[dict]:
-    """heading_path eslesmesi: tam eslesme -> Turkce/kucuk harf katlanmis -> tekil yaprak baslik."""
-    q = " ".join(heading.split())
-    if not q:
+    """heading_path eslesmesi: ham tam eslesme -> bosluk normal -> Turkce katlanmis -> tekil yaprak."""
+    raw_q = heading.strip()
+    if not raw_q:
         return []
-    exact = [s for s in sections if s["heading"] == q]
-    if exact:
-        return exact
-    fq = fold_tr(q)
-    folded = [s for s in sections if fold_tr(s["heading"]) == fq]
+    exact_raw = [s for s in sections if s["heading"] == raw_q]
+    if exact_raw:
+        return exact_raw
+    norm_q = " ".join(raw_q.split())
+    exact_norm = [s for s in sections if " ".join(s["heading"].split()) == norm_q]
+    if exact_norm:
+        return exact_norm
+    fq = fold_tr(norm_q)
+    folded = [s for s in sections if fold_tr(" ".join(s["heading"].split())) == fq]
     if folded:
         return folded
-    leaf_hits = [s for s in sections if fold_tr(s["heading"].split(" > ")[-1]) == fq]
-    unique_paths = {s["heading"] for s in leaf_hits}
+    leaf_hits = [s for s in sections if fold_tr(" ".join(s["heading"].split(" > ")[-1].split())) == fq]
+    unique_paths = {" ".join(s["heading"].split()) for s in leaf_hits}
     if len(unique_paths) == 1:
         return leaf_hits
     return []
+
+
+def _format_section_result(doc_id: str, full_sha: str, meta: dict, matched: list[dict]) -> dict:
+    ranges = [[s["start_line"], s["end_line"]] for s in matched]
+    out: dict = {
+        "path": doc_id,
+        "sha256": full_sha,
+        "frontmatter": meta,
+        "partial": True,
+        "heading": matched[0]["heading"],
+        "ranges": ranges,
+        "section": "\n\n".join(s["text"] for s in matched if s["text"]),
+    }
+    if len(matched) == 1:
+        out["start_line"] = matched[0]["start_line"]
+        out["end_line"] = matched[0]["end_line"]
+    else:
+        out["sections"] = [
+            {"start_line": s["start_line"], "end_line": s["end_line"], "text": s["text"]}
+            for s in matched
+        ]
+    return out
 
 
 def read_note(
@@ -747,17 +773,7 @@ def read_note(
             avail = list(dict.fromkeys(s["heading"] for s in allowed))
             hint = (", erişilebilir başlıklar: " + ", ".join(avail[:12])) if avail else " (bu projeye ait bölüm yok)"
             raise VaultError(f"Arşiv bölümü bulunamadı veya erişim yok: {heading!r}{hint}")
-        joined = "\n\n".join(s["text"] for s in matched if s["text"])
-        return {
-            "path": doc_id,
-            "sha256": full_sha,
-            "frontmatter": meta,
-            "partial": True,
-            "heading": matched[0]["heading"],
-            "start_line": matched[0]["start_line"],
-            "end_line": matched[-1]["end_line"],
-            "section": joined,
-        }
+        return _format_section_result(doc_id, full_sha, meta, matched)
 
     _assert_access(doc_id, meta, project)
     if not has_heading and not has_lines:
@@ -770,20 +786,12 @@ def read_note(
             avail = list(dict.fromkeys(s["heading"] for s in all_secs))
             hint = (", mevcut başlıklar: " + ", ".join(avail[:12])) if avail else ""
             raise VaultError(f"Bölüm bulunamadı: {heading!r}{hint}")
-        joined = "\n\n".join(s["text"] for s in matched if s["text"])
-        return {
-            "path": doc_id,
-            "sha256": full_sha,
-            "frontmatter": meta,
-            "partial": True,
-            "heading": matched[0]["heading"],
-            "start_line": matched[0]["start_line"],
-            "end_line": matched[-1]["end_line"],
-            "section": joined,
-        }
+        return _format_section_result(doc_id, full_sha, meta, matched)
 
-    all_lines = text.split("\n")
+    all_lines = text.splitlines()
     total = len(all_lines)
+    if total == 0:
+        raise VaultError("Dosya boş; satır aralığı okunamaz.")
     s_ln = int(start_line) if start_line is not None else 1
     e_ln = min(total, int(end_line)) if end_line is not None else total
     if s_ln > total:
@@ -795,6 +803,7 @@ def read_note(
         "partial": True,
         "start_line": s_ln,
         "end_line": e_ln,
+        "ranges": [[s_ln, e_ln]],
         "total_lines": total,
         "section": "\n".join(all_lines[s_ln - 1 : e_ln]),
     }
