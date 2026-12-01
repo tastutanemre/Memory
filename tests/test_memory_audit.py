@@ -191,7 +191,7 @@ class MemoryAuditTests(IsolatedCase):
             encoding="utf-8",
         )
 
-        # Open 5 threads via hand-edit (exact line numbers known: L10..L14)
+        # Open 5 threads (L10..L14): first 4 with explicit timestamps so open time is known, 5th hand-added without date
         t_path = v / "projects" / "audit-edge" / "Acik-Konular.md"
         t_path.write_text(
             "---\n"
@@ -203,10 +203,10 @@ class MemoryAuditTests(IsolatedCase):
             "\n"
             "# audit-edge — Açık Konular\n"
             "\n"
-            "- [ ] PR #7201 kontrol edilecek\n"
-            "- [ ] PR #7203 birleştirme bekliyor\n"
-            "- [ ] PR #7204 birleştirme bekliyor\n"
-            "- [ ] PR #7205 inceleme bekliyor\n"
+            "- [ ] 2026-11-30 10:00 PR #7201 kontrol edilecek\n"
+            "- [ ] 2026-11-30 10:00 PR #7203 birleştirme bekliyor\n"
+            "- [ ] 2026-11-30 10:00 PR #7204 birleştirme bekliyor\n"
+            "- [ ] 2026-11-30 10:00 PR #7205 inceleme bekliyor\n"
             "- [ ] PR #7206 elle eklendi\n",
             encoding="utf-8",
         )
@@ -236,7 +236,8 @@ class MemoryAuditTests(IsolatedCase):
         unv_by_line = {u["line"]: u["text"] for u in res["unverified"]}
         self.assertEqual(set(unv_by_line.keys()), {10, 11, 13, 14})
 
-        # (4) Code block in an active receipt ("PR #7524 birleştirildi") + date-only same-day thread
+        # (4) Code block in an active receipt ("PR #7524 birleştirildi"), date-only same-day thread,
+        # 16:00 open vs 09:00 same-day receipt, and PR mentioned only as source ("PR #7527'den doğan kural")
         # must NOT produce false positives; duplicate broken targets are grouped in broken_link_groups.
         (v / "projects" / "audit-edge" / "ikinci-kirik.md").write_text(
             "---\ntitle: İkinci Kırık\nkind: note\nproject: audit-edge\nstatus: active\n---\n\n[[yok-wiki]]\n",
@@ -244,21 +245,26 @@ class MemoryAuditTests(IsolatedCase):
         )
         t_path.write_text(
             t_path.read_text(encoding="utf-8")
-            + "- [ ] PR #7524 kod bloğu örneği testi\n"
-            + "- [ ] 2026-12-01 PR #7525 aynı gün kaynak kuralı\n",
+            + "- [ ] 2026-11-30 10:00 PR #7524 kod bloğu örneği testi\n"
+            + "- [ ] 2026-12-01 PR #7525 aynı gün kaynak kuralı\n"
+            + "- [ ] 2026-12-01 16:00 PR #7526 öğleden sonra açıldı\n"
+            + "- [ ] 2026-11-30 10:00 PR #7527'den doğan kuralı rehbere ekle\n",
             encoding="utf-8",
         )
         (v / "receipts" / "2026-12").mkdir(parents=True, exist_ok=True)
         (v / "receipts" / "2026-12" / "kod-ve-ayni-gun.md").write_text(
             "---\ntitle: Kod ve Aynı Gün\nkind: receipt\nproject: audit-edge\nstatus: active\n"
-            "created_at: '2026-12-01T14:00:00'\nupdated_at: '2026-12-01T14:00:00'\n---\n\n"
-            "# Makbuz\n\nPR #7525 birleştirildi.\n\n```text\nPR #7524 birleştirildi.\n```\n",
+            "created_at: '2026-12-01T09:00:00'\nupdated_at: '2026-12-01T09:00:00'\n---\n\n"
+            "# Makbuz\n\nPR #7525 birleştirildi. PR #7526 birleştirildi. PR #7527 birleştirildi.\n\n"
+            "```text\nPR #7524 birleştirildi.\n```\n",
             encoding="utf-8",
         )
         res2 = vault.audit_memory(v, project="audit-edge", state_dir=s)
         stale_ids = {cid for item in res2["stale_completed"] for cid in item["matched_ids"]}
         self.assertNotIn("pr:7524", stale_ids)
         self.assertNotIn("pr:7525", stale_ids)
+        self.assertNotIn("pr:7526", stale_ids)
+        self.assertNotIn("pr:7527", stale_ids)
         yok_grp = [g for g in res2["broken_link_groups"] if g["target"] == "yok-wiki"][0]
         self.assertEqual(yok_grp["count"], 2)
 

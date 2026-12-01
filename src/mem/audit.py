@@ -19,13 +19,20 @@ _WIKILINK_RE = re.compile(r"!?\[\[([^\[\]\n]+)\]\]")
 _MDLINK_RE = re.compile(r"!?\[[^\]\n]*\]\(([^()\n]+)\)")
 _THREAD_LINE_RE = re.compile(r"^\s*-\s+\[\s*\]\s+(.*)$")
 _THREAD_TAG_RE = re.compile(r"\s*<!--\s*t:([a-z0-9_-]+)\s+h:([a-z0-9_-]+)\s*-->\s*$")
-_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)\b")
 
 # Kesin is / PR / ticket kimlikleri (anlam benzerligi yerine deterministik kimlik eslestirmesi)
 _PR_ID_RE = re.compile(r"(?i)\b(?:pr|pull\s+request)\s*(?:#|-|\s)?\s*(\d{1,6})\b")
 _TICKET_ID_RE = re.compile(r"\b([A-Z]{2,10}-\d{1,6})\b")
 _THREAD_REF_RE = re.compile(r"(?i)\bt:([a-z0-9_-]{4,16})\b")
 _HASH_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_])#(\d{1,6})\b")
+# Bir PR/is kimligi acik konuda yalniz kaynak/referans olarak aniliyorsa (is o PR'in kendisi degilse)
+_SOURCE_REF_BEFORE_RE = re.compile(
+    r"(?i)(?:kaynak|referans|ref|bkz|from|after|based\s+on|since)\s*[:\-]?\s*$"
+)
+_SOURCE_REF_AFTER_RE = re.compile(
+    r"(?i)^(?:'?(?:den|dan|ten|tan|deki|daki|teki|taki)\b|\s+(?:sonrasi|sonra|uzerine|dayanan|kaynakli|dogan|referans|sonucunda)\b)"
+)
 
 # Acik tamamlanma kaniti sozcukleri (fold_tr sonrasi ASCII kucuk harf)
 _STRONG_CLOSE_RE = re.compile(
@@ -105,18 +112,27 @@ def _parse_dt(raw: str | None, fallback_mtime: float = 0.0) -> datetime:
     return datetime.min
 
 
-def _extract_work_ids(text: str) -> set[str]:
+def _extract_work_ids(text: str, exclude_source_refs: bool = False) -> set[str]:
     """Metinden kesin is / PR / ticket / thread kimliklerini cikarir."""
     ids: set[str] = set()
     clean = _strip_code_spans(text or "")
+
+    def _is_source_ref(start: int, end: int) -> bool:
+        if not exclude_source_refs:
+            return False
+        before = fold_tr(clean[max(0, start - 28) : start])
+        after = fold_tr(clean[end : min(len(clean), end + 32)])
+        return bool(_SOURCE_REF_BEFORE_RE.search(before) or _SOURCE_REF_AFTER_RE.search(after))
+
     for m in _PR_ID_RE.finditer(clean):
-        ids.add(f"pr:{int(m.group(1))}")
+        if not _is_source_ref(m.start(), m.end()):
+            ids.add(f"pr:{int(m.group(1))}")
     for m in _HASH_ISSUE_RE.finditer(clean):
-        # "#18" tek basina geciyorsa pr:18 ile ortusebilmesi icin ayni sayisal anahtara bagla
-        ids.add(f"pr:{int(m.group(1))}")
+        if not _is_source_ref(m.start(), m.end()):
+            ids.add(f"pr:{int(m.group(1))}")
     for m in _TICKET_ID_RE.finditer(clean):
         tok = m.group(1).upper()
-        if not tok.startswith("PR-"):
+        if not tok.startswith("PR-") and not _is_source_ref(m.start(), m.end()):
             ids.add(f"ticket:{tok.lower()}")
     for m in _THREAD_REF_RE.finditer(clean):
         ids.add(f"thread:{m.group(1).lower()}")
@@ -268,14 +284,17 @@ def _parse_open_threads(body: str, start_line: int = 1) -> list[dict]:
         if not text:
             continue
         dm = _ISO_DATE_RE.search(text)
-        explicit_date = _parse_dt(dm.group(1)) if dm else None
+        explicit_raw = dm.group(1) if dm else None
+        explicit_date = _parse_dt(explicit_raw) if explicit_raw else None
+        explicit_date_only = bool(explicit_raw and len(explicit_raw) == 10)
         items.append({
             "line": line_no,
             "id": tid,
             "owner": owner,
             "text": text,
-            "work_ids": _extract_work_ids(text) | ({f"thread:{tid}"} if tid else set()),
+            "work_ids": _extract_work_ids(text, exclude_source_refs=True) | ({f"thread:{tid}"} if tid else set()),
             "explicit_date": explicit_date,
+            "explicit_date_only": explicit_date_only,
         })
     return items
 
@@ -431,8 +450,9 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
             work_ids = it["work_ids"]
             # Bu acik konuyu acan makbuz varsa kesin saatini bul; yalniz gun bazli acik tarih varsa
             # ayni gun icindeki (muhtemelen daha onceki saatteki) makbuzlar sonradan gelmis sayilmaz.
+            # Acilis zamani hic bilinmiyorsa (ne acik tarih ne acan makbuz) kanit dogrulanamadi kalir.
             opened_dt = it["explicit_date"]
-            opened_date_only = opened_dt is not None
+            opened_date_only = bool(it["explicit_date_only"])
             opened_receipt_ids: set[str] = set()
             norm_thread_text = fold_tr(it["text"])
             for ev in proj_evidence:
@@ -446,25 +466,19 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
                         if opened_dt is None or opened_date_only or ev["dt"] < opened_dt:
                             opened_dt = ev["dt"]
                             opened_date_only = False
-            # Acilis tarihi acik degilse ve acan makbuz yoksa dosyanin mtime'ini alt sinir al;
-            # boylece elle eklenen yeni acik konu daha eski bir makbuzla yanlislikla kapatilmaz.
-            if opened_dt is None and t_mtime > 0:
-                opened_dt = datetime.fromtimestamp(t_mtime).replace(microsecond=0)
-                opened_date_only = False
 
-            # Yalniz kesin is/PR/ticket kimligi varsa (salt thread ID haric) tamamlanma kaniti ara
+            # Yalniz kesin is/PR/ticket kimligi VE bilinen acilis zamani varsa tamamlanma kaniti ara
             matchable_ids = {wid for wid in work_ids if not wid.startswith("thread:")}
             found_ev = None
-            if matchable_ids:
+            if matchable_ids and opened_dt is not None:
                 for ev in proj_evidence:
                     if ev["doc_id"] in opened_receipt_ids:
                         continue
-                    if opened_dt is not None:
-                        if opened_date_only:
-                            if ev["dt"].date() <= opened_dt.date():
-                                continue
-                        elif ev["dt"] < opened_dt:
+                    if opened_date_only:
+                        if ev["dt"].date() <= opened_dt.date():
                             continue
+                    elif ev["dt"] < opened_dt:
+                        continue
                     excerpt = _sentence_has_completion_for_id(ev["body"], matchable_ids)
                     if excerpt is not None:
                         matched = sorted(_extract_work_ids(excerpt) & matchable_ids)
@@ -490,6 +504,12 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
                     **found_ev,
                 })
             else:
+                if not matchable_ids:
+                    u_reason = "Açık konuda kesin iş/PR kimliği yok; yerel kanıtla otomatik doğrulanamadı."
+                elif opened_dt is None:
+                    u_reason = "Açık konunun açılış zamanı bilinmediği için kanıtın sonradan geldiği doğrulanamadı."
+                else:
+                    u_reason = "Bu iş/PR kimliği için açılıştan sonra gelmiş tamamlanma kanıtı bulunamadı."
                 unverified.append({
                     "classification": "doğrulanamadı",
                     "signal": "unverified",
@@ -500,11 +520,7 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
                     "owner": it["owner"],
                     "text": it["text"],
                     "work_ids": sorted(matchable_ids),
-                    "reason": (
-                        "Bu iş/PR kimliği için daha yeni tamamlanma kanıtı bulunamadı."
-                        if matchable_ids
-                        else "Açık konuda kesin iş/PR kimliği yok; yerel kanıtla otomatik doğrulanamadı."
-                    ),
+                    "reason": u_reason,
                 })
 
     grouped: dict[str, list[dict]] = {}
