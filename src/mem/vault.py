@@ -630,10 +630,12 @@ def search_memory(vault_root, query: str, project: str | None = None, limit: int
     conn = store.connect(ctx.state_dir)
     try:
         store.sync_vault(conn, ctx.vault_root)
+        syn_groups = config.load_synonyms(ctx.vault_root)
         results = search_vault(conn, query, project=project, limit=limit,
                                include_superseded=include_superseded,
                                include_archived=include_archived, kinds=klist,
-                               reranker=_gate_external(ctx, reranker))
+                               reranker=_gate_external(ctx, reranker),
+                               synonym_groups=syn_groups)
         if results:
             try:
                 store.record_usage(conn, [r["doc_id"] for r in results], "search")
@@ -928,9 +930,11 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
             skip = {"Core.md", "Kurallar.md"}
             if slug:
                 skip |= {f"projects/{slug}/{n}" for n in ("Kurallar.md", "Acik-Konular.md", "Son-Oturum.md")}
+            syn_groups = config.load_synonyms(ctx.vault_root)
             for r in search_vault(conn, task_hint, project=slug, limit=10,
                                   kinds=["decision", "rule", "knowledge", "note", "overview"],
-                                  reranker=_gate_external(ctx, reranker)):
+                                  reranker=_gate_external(ctx, reranker),
+                                  synonym_groups=syn_groups):
                 if r["doc_id"] in skip:
                     continue
                 relevant.append({k: r[k] for k in ("doc_id", "title", "kind", "heading_path", "snippet", "score")})

@@ -624,6 +624,13 @@ def cmd_doctor(args) -> int:
         )
     except (sqlite3.Error, OSError, ValueError) as exc:
         add("WARN", "Kullanım/sağlık özeti", str(exc))
+    syn_path = config.synonyms_file(root)
+    if syn_path.is_file():
+        try:
+            groups = config.load_synonyms(root, strict=True)
+            add("PASS", "Eşanlamlılar (synonyms.json)", f"{len(groups)} grup")
+        except (OSError, ValueError) as exc:
+            add("WARN", "Eşanlamlılar (synonyms.json)", f"okunamadı: {exc}")
     return _doctor_report(args, checks)
 
 

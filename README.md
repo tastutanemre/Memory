@@ -115,6 +115,7 @@ Standart tam metin arama motorları Türkçe sondan eklemeli kelimelerde başar�
   1. FTS5 BM25 ağırlıkları: `başlık (8.0) > başlık_yolu (4.0) > gövde (2.0) > gölge_kök (1.5)`.
   2. Aktif projeye ait belgelere `×1.25` proje çarpanı; `decision` ve `rule` belgelerine `×1.15` öncelik çarpanı; ham oturum makbuzlarına (`receipt`) gürültüyü azaltmak için `×0.65` ağırlık uygulanır.
   3. **1-Hop `[[WikiLink]]` Graf Yakınlığı:** En yüksek puanlı ilk 3 sonuca doğrudan `[[WikiLink]]` ile bağlı olan komşu notlara `+0.10 × tepe_puan` bağlam bonusu verilir.
+- **İsteğe Bağlı Çevrimdışı Eşanlamlılar (`synonyms.json`):** Kasa köküne `{"groups": [["önbellek", "cache", "redis"], ["zamanlanmış", "cron"]]}` biçiminde bir `synonyms.json` dosyası koyduğunuzda sorgu zamanında hem tek kelimeler (Türkçe kök duyarlı) hem çok kelimeli deyimler (`"yapay zeka"` ↔ `"llm"`) FTS5 ifadesine genişletilir; yeniden indeksleme gerekmez ve %100 çevrimdışı çalışır.
 
 ### 3.4. `bootstrap` Bağlam Bütçesi ve Taban Pay Algoritması (`vault.py`)
 `memory_bootstrap` çağrıldığında ajanın bağlam penceresini şişirmeden en kritik bilgileri sırasıyla birleştirir:
@@ -457,6 +458,7 @@ python mem.py advisor status --profile personal
 ├── .mem-vault.json                # Kasa kimliği ve DLP modu
 ├── .obsidian/graph.json           # Hazır Obsidian renk grupları ve gürültü filtresi
 ├── projects.json                  # Beyaz listedeki projeler, repo kökleri ve etiketler
+├── synonyms.json                  # (İsteğe bağlı) Çevrimdışı arama eşanlamlı grupları
 ├── dlp-patterns.txt               # Kullanıcıya/kuruma özel ek DLP desenleri
 ├── Core.md                        # Kullanıcı kimliği, çalışma biçimi ve kalıcı tercihler
 ├── Kurallar.md                    # Genel kurallar (isteğe bağlı {tags: ...} etiketli)
