@@ -180,6 +180,27 @@ class SearchMissAndEvalTests(IsolatedCase):
         self.assertIn("Kaçan aramalar", by_name)
         self.assertIn("hâlâ ilk 3 dışı=1", by_name["Kaçan aramalar"]["detail"])
 
+    def test_append_preserves_malformed_and_custom_lines(self) -> None:
+        dec = vault.record_decision(
+            self.root, "alpha", "Redis TTL 300s",
+            "Redis üzerinde TTL değeri 300 saniye olarak sabitlenir.",
+            state_dir=self.state,
+        )
+        mpath = self.root / "projects/alpha/olcum/kacan-aramalar.jsonl"
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        # Elle yazilmis bozuk satir + ozel yorum satiri (sonda newline olmadan)
+        mpath.write_text('{bozuk json\n{"yorum": "elle eklendi"}', encoding="utf-8")
+
+        res = vault.record_search_miss(
+            self.root, self.repo_a, "önbellek ne zaman bayatlar", dec["path"], state_dir=self.state,
+        )
+        self.assertEqual(res["status"], "recorded")
+        lines = mpath.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0], "{bozuk json")
+        self.assertEqual(lines[1], '{"yorum": "elle eklendi"}')
+        self.assertEqual(json.loads(lines[2])["query"], "önbellek ne zaman bayatlar")
+
 
 if __name__ == "__main__":
     unittest.main()

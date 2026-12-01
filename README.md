@@ -315,12 +315,12 @@ Oturum başında bağlamı yükler.
 ### `memory_search`
 Türkçe kök/ek duyarlı FTS5 BM25 + `[[WikiLink]]` graf yakınlığıyla arama yapar.
 - **Parametreler:** `query` *(zorunlu)*, `cwd`, `limit` *(int, `1..30`, varsayılan `8`)*, `include_superseded` *(bool, varsayılan `false`)*, `include_archived` *(bool, varsayılan `false`)*, `project`.
-- **Davranış:** Proje kapsamında arama yapılırken başka projelerin notları ve projesiz (`project: null`) ham makbuzlar sonuçlara sızmaz; ortak `knowledge/` notları dahil edilir.
+- **Davranış:** Proje kapsamında arama yapılırken başka projelerin notları ve projesiz (`project: null`) ham makbuzlar sonuçlara sızmaz; ortak `knowledge/` notları dahil edilir. `include_archived=true` ile proje kapsamında projenin arşivlenmiş notları (ör. `compact` ile sıkıştırılmış makbuzlar) ve `archive/YYYY-MM.md` içinde yalnız o projenin işaretli bölümleri (`<!-- proje: <slug> -->`, `<!-- kurallar: projects/<slug>/Kurallar.md -->`) gelir; başka projelerin ve genel kuralların arşiv bölümleri gelmez. Arşiv notunun tamamı yine yalnız kasa kapsamında `memory_read` ile okunabilir.
 
 ### `memory_search_miss`
 Arama beklenen notu kaçırdığında `(query, expected)` çiftini kasada `projects/<slug>/olcum/kacan-aramalar.jsonl` (kasa kapsamında `olcum/kacan-aramalar.jsonl`) dosyasına kaydeder; `.md` olmadığı için FTS5 indeksini kirletmez ama kasa yedeğine girer.
 - **Parametreler:** `query` *(zorunlu)*, `expected` *(zorunlu — beklenen notun kasa içi yolu)*, `note` *(isteğe bağlı)*, `cwd`, `project`.
-- **Davranış:** `expected` proje kapsamı dışındaysa veya yoksa reddedilir; `query`/`note` DLP kalkanından geçer; mükerrer çiftler tekrar yazılmaz. CLI karşılıkları: `mem miss` ve `mem eval [--project ...] [--holdout <json>]`. `include_archived=true` ile proje kapsamında projenin arşivlenmiş notları (ör. `compact` ile sıkıştırılmış makbuzlar) ve `archive/YYYY-MM.md` içinde yalnız o projenin işaretli bölümleri (`<!-- proje: <slug> -->`, `<!-- kurallar: projects/<slug>/Kurallar.md -->`) gelir; başka projelerin ve genel kuralların arşiv bölümleri gelmez. Arşiv notunun tamamı yine yalnız kasa kapsamında `memory_read` ile okunabilir.
+- **Davranış:** `expected` proje kapsamı dışındaysa veya yoksa reddedilir; `query`/`note` DLP kalkanından geçer; mükerrer çiftler tekrar yazılmaz. CLI karşılıkları: `mem miss` ve `mem eval [--project ...] [--holdout <json>]`.
 
 ### `memory_read`
 Belirtilen notun tam içeriğini, ayrıştırılmış frontmatter bilgisini ve güncel `sha256` özetini döndürür.
