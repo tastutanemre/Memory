@@ -78,8 +78,9 @@ def cmd_project_add(args) -> int:
     root, sd = _vault_ctx(args)
     roots = args.root or [os.getcwd()]
     res = vault.register_project(root, args.slug, roots, name=args.name, description=args.description or "",
-                                 state_dir=sd, tags=args.tag)
-    _out(args, res, f"Proje {res['status']}: {res['slug']} ({res['name']})\nKökler: {', '.join(res['roots'])}")
+                                 state_dir=sd, tags=args.tag, budget_chars=args.budget)
+    budget_note = f"\nBootstrap bütçesi: {res['bootstrap_budget_chars']} kr" if res.get("bootstrap_budget_chars") else ""
+    _out(args, res, f"Proje {res['status']}: {res['slug']} ({res['name']})\nKökler: {', '.join(res['roots'])}{budget_note}")
     return EXIT_OK
 
 
@@ -629,13 +630,29 @@ def cmd_doctor(args) -> int:
     if grules_body:
         v_mandatory.append("## Genel kurallar\n\n" + grules_body)
     vault_wide_len = len("\n\n".join(v_mandatory))
-    max_len = vault_wide_len
+    invalid_budgets: list[str] = []
+    try:
+        v_budget = config.resolve_bootstrap_budget(root, project=None, strict=True)
+    except ValueError as exc:
+        invalid_budgets.append(f"genel ({exc})")
+        v_budget = config.DEFAULT_BOOTSTRAP_BUDGET
+    peak_len = vault_wide_len
+    peak_budget = v_budget
     over: list[str] = []
-    if vault_wide_len >= 6000:
-        over.append(f"genel ({vault_wide_len} kr{', >8000 bütçe aşımı' if vault_wide_len > 8000 else ''})")
+    if 4 * vault_wide_len >= 3 * v_budget:
+        over.append(f"genel ({vault_wide_len} kr{f', >{v_budget} bütçe aşımı' if vault_wide_len > v_budget else ''})")
     for proj in projects:
         slug = proj["slug"]
         pname = proj.get("name", slug)
+        raw_p_budget = proj.get("bootstrap_budget_chars")
+        if raw_p_budget is not None:
+            try:
+                p_budget = config.validate_budget_chars(raw_p_budget)
+            except ValueError as exc:
+                invalid_budgets.append(f"{slug} ({exc})")
+                p_budget = v_budget
+        else:
+            p_budget = v_budget
         filtered_global = vault._filter_global_rules(grules_body, root, slug)
         prules = _read_doctor_rule(f"projects/{slug}/Kurallar.md")
         mandatory = [f"# Hafıza bağlamı — {pname} ({slug})"]
@@ -646,16 +663,20 @@ def cmd_doctor(args) -> int:
         if prules is not None:
             mandatory.append(f"## Proje kuralları ({slug})\n\n" + (prules or "(kural yok)"))
         mlen = len("\n\n".join(mandatory))
-        if mlen > max_len:
-            max_len = mlen
-        if mlen >= 6000:
-            over.append(f"{slug} ({mlen} kr{', >8000 bütçe aşımı' if mlen > 8000 else ''})")
-    pct = round(max_len * 100 / 8000)
+        lhs = mlen * peak_budget
+        rhs = peak_len * p_budget
+        if lhs > rhs or (lhs == rhs and mlen > peak_len):
+            peak_len, peak_budget = mlen, p_budget
+        if 4 * mlen >= 3 * p_budget:
+            over.append(f"{slug} ({mlen} kr{f', >{p_budget} bütçe aşımı' if mlen > p_budget else ''})")
+    if invalid_budgets:
+        add("WARN", "Bootstrap bütçe ayarı", f"geçersiz bütçe ayarı: {', '.join(invalid_budgets)}")
+    peak_pct = round(peak_len * 100 / peak_budget)
     if over:
         add("WARN", "Bootstrap kural bütçesi",
-            f"en yüksek={max_len} kr (%{pct} / 8000); aşan kapsamlar: {', '.join(over)}")
+            f"en yüksek={peak_len} kr (%{peak_pct} / {peak_budget}); aşan kapsamlar: {', '.join(over)}")
     else:
-        add("PASS", "Bootstrap kural bütçesi", f"en yüksek={max_len} kr (%{pct} / 8000)")
+        add("PASS", "Bootstrap kural bütçesi", f"en yüksek={peak_len} kr (%{peak_pct} / {peak_budget})")
 
     try:
         health = vault.usage_health_summary(root, sdir)
@@ -756,6 +777,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--name")
     s.add_argument("--description")
     s.add_argument("--tag", action="append", help="proje etiketi (kural filtreleme için, ör. python, android)")
+    s.add_argument("--budget", type=int, default=None,
+                   help="proje bazlı bootstrap karakter bütçesi (500..50000; varsayılan: kasa/12000)")
     s.set_defaults(func=cmd_project_add)
     s = psub.add_parser("list", parents=[common], help="kayıtlı projeler")
     s.set_defaults(func=cmd_project_list)
@@ -798,7 +821,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("bootstrap", parents=[common, scoped, advisor_opt], help="oturum bağlamı")
     s.add_argument("--task", help="görev ipucu")
-    s.add_argument("--budget", type=int, default=8000)
+    s.add_argument("--budget", type=int, default=None,
+                   help="hedef karakter bütçesi (500..50000; varsayılan: proje > kasa > 12000)")
     s.add_argument("--harness", help="istemci/rol kimliği (harness:* kural filtresi için)")
     s.add_argument("--tag", action="append", help="oturum etiketi (proje kuralı etiket filtresi için, tekrarlanabilir)")
     s.set_defaults(func=cmd_bootstrap)

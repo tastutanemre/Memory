@@ -120,7 +120,7 @@ Standart tam metin arama motorları Türkçe sondan eklemeli kelimelerde başar�
 ### 3.4. `bootstrap` Bağlam Bütçesi ve Taban Pay Algoritması (`vault.py`)
 `memory_bootstrap` çağrıldığında ajanın bağlam penceresini şişirmeden en kritik bilgileri sırasıyla birleştirir:
 1. **Zorunlu Katman (Asla Kırpılmaz):** `Core.md` + proje/oturum etiketlerine ve `harness:<ad>` rol etiketlerine göre filtrelenmiş `Kurallar.md` + `projects/<slug>/Kurallar.md`. Proje kurallarındaki normal konu etiketleri yalnız `tags` açıkça verildiğinde filtrelenir (mevcut proje kuralları sessizce gizlenmez); `harness:<ad>` etiketli kurallar ise başka istemcilere otomatik gizlenir. Eşleşmeyen etiketli kurallar tam metin yerine tek satırlık bir bilgi notuna indirilir.
-2. **Garantili Devir Katmanı (`Açık konular` → `Son oturum`):** Oturum devri, arama ipucundan daha kritiktir. `Açık konular` bölümü üstte yer aldığında `Son oturum` kartlarındaki tekrarlanan `**Açık konular:**` blokları yalnızca bootstrap çıktısından elenir (diskteki `Son-Oturum.md` korunur). Zorunlu kurallar `budget_chars` (varsayılan `8000`) sınırını doldursa veya aşsa bile `Açık konular` ve `Son oturum` bölümlerinin her birine **en az 1.200 karakter kaynak içerik taban payı** garanti edilir ve bütçe aşımı varsa çıktıya açık bir uyarı notu düşülür.
+2. **Garantili Devir Katmanı (`Açık konular` → `Son oturum`):** Oturum devri, arama ipucundan daha kritiktir. `Açık konular` bölümü üstte yer aldığında `Son oturum` kartlarındaki tekrarlanan `**Açık konular:**` blokları yalnızca bootstrap çıktısından elenir (diskteki `Son-Oturum.md` korunur). Hedef karakter bütçesi şu öncelik sırasıyla çözülür: çağrıdaki `budget_chars` → projedeki `bootstrap_budget_chars` (`projects.json` / `mem project add --budget`) → kasadaki `bootstrap_budget_chars` (`.mem-vault.json` içine `"bootstrap_budget_chars": 16000` eklenerek ayarlanır) → varsayılan `12000`. Zorunlu kurallar bu sınırı doldursa veya aşsa bile `Açık konular` ve `Son oturum` bölümlerinin her birine **en az 1.200 karakter kaynak içerik taban payı** garanti edilir ve bütçe aşımı varsa çıktıya açık bir uyarı notu düşülür.
 3. **Görev İpucu Katmanı (`İlgili notlar`):** `task_hint` verilmişse makbuzlar dışlanarak (`decision`, `rule`, `knowledge`, `note`, `overview`) en ilgili 4 not kalan bütçeye sığdığı ölçüde eklenir.
 
 ### 3.5. Çok Ajanlı `Acik-Konular.md` Sahipliği ve Serbest Metin Korunumu
@@ -269,7 +269,7 @@ python mem.py connect devin --profile personal
 python mem.py doctor --profile personal
 ```
 
-`doctor` komutu; Python sürümünü, SQLite FTS5 desteğini, kasa dizinini, `.mem-vault.json` ve DLP kalkanını, `state_dir` izolasyonunu, yazar kilidini, FTS5 indeks bütünlüğünü, kayıtlı proje köklerinin varlığını, proje bazında **bootstrap zorunlu kural bütçesini**, **makbuz yükünü** (`compact` adayı), **bayat açık konuları** (14+ gün güncellenmeyen) ve `state_dir` içindeki kasa dışı **30 günlük kullanım sayacını** (`search` / `bootstrap` isabetleri; düşük okunma tek başına silme gerekçesi değildir) tek seferde denetler.
+`doctor` komutu; Python sürümünü, SQLite FTS5 desteğini, kasa dizinini, `.mem-vault.json` ve DLP kalkanını, `state_dir` izolasyonunu, yazar kilidini, FTS5 indeks bütünlüğünü, kayıtlı proje köklerinin varlığını, proje bazında yapılandırılmış **bootstrap zorunlu kural bütçesini**, **makbuz yükünü** (`compact` adayı), **bayat açık konuları** (14+ gün güncellenmeyen) ve `state_dir` içindeki kasa dışı **30 günlük kullanım sayacını** (`search` / `bootstrap` / `read` isabetleri; düşük okunma tek başına silme gerekçesi değildir) tek seferde denetler.
 
 ---
 
@@ -309,7 +309,7 @@ Tüm araçlar kapsam doğrulaması için `cwd` (aktif çalışma alanı yolu) ve
 
 ### `memory_bootstrap`
 Oturum başında bağlamı yükler.
-- **Parametreler:** `cwd` *(zorunlu, `--vault-scope` hariç)*, `task_hint` *(string)*, `tags` *(string listesi — proje kuralı konu etiketlerini filtrelemek için isteğe bağlı)*, `harness` *(string — `harness:*` kural filtresi için; sunucuda `--harness` yapılandırılmışsa sunucu kimliği önceliklidir)*, `budget_chars` *(int, `500..50000`, varsayılan `8000`)*, `project` *(string)*.
+- **Parametreler:** `cwd` *(zorunlu, `--vault-scope` hariç)*, `task_hint` *(string)*, `tags` *(string listesi — proje kuralı konu etiketlerini filtrelemek için isteğe bağlı)*, `harness` *(string — `harness:*` kural filtresi için; sunucuda `--harness` yapılandırılmışsa sunucu kimliği önceliklidir)*, `budget_chars` *(int, `500..50000`, varsayılan: proje `bootstrap_budget_chars` → kasa `bootstrap_budget_chars` → `12000`)*, `project` *(string)*.
 - **Davranış:** Zorunlu kurallar asla kesilmez; `Açık konular` ve `Son oturum` bölümleri her biri en az `1200` karakter taban pay alır (bu nedenle zorunlu kurallar büyükse toplam metin `budget_chars` değerini ~`2400+` karakter aşabilir). Kayıtsız dizinde `status: unregistered_workspace` döner.
 
 ### `memory_search`
@@ -373,7 +373,7 @@ python mem.py project add order-service --root /dev/order-service --name "Order 
 python mem.py project list
 
 # Bağlam, arama ve okuma
-python mem.py bootstrap --cwd /dev/order-service --task "ödeme iadesi" --budget 8000
+python mem.py bootstrap --cwd /dev/order-service --task "ödeme iadesi" --budget 12000
 python mem.py search --cwd /dev/order-service "önbellek kararları" --limit 10 [--include-superseded] [--include-archived]
 python mem.py read --cwd /dev/order-service projects/order-service/Order-Service.md
 

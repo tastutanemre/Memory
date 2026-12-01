@@ -40,7 +40,7 @@ TOOLS = [
                              "tags": _STR_LIST, "harness": _STR,
                              "budget_chars": {
                                  "type": "integer", "minimum": 500, "maximum": 50000,
-                                 "description": "Hedef karakter bütçesi (varsayılan 8000). Zorunlu kurallar kesilmez ve açık konular + son oturum için 1200'er karakterlik taban pay korunduğundan toplam çıktı bu sınırı ~2400+ karakter aşabilir.",
+                                 "description": "Hedef karakter bütçesi (varsayılan 12000; kasa/proje ayarıyla değişebilir). Zorunlu kurallar kesilmez ve açık konular + son oturum için 1200'er karakterlik taban pay korunduğundan toplam çıktı bu sınırı ~2400+ karakter aşabilir.",
                              }}, ["cwd"]),
     },
     {
@@ -270,8 +270,11 @@ class McpServer:
             if scope["status"] != "ok":
                 return self._refuse(scope)
             effective_harness = configured_harness or a.get("harness")
+            raw_budget = a.get("budget_chars")
+            if raw_budget is not None and (isinstance(raw_budget, bool) or not isinstance(raw_budget, int)):
+                raise ValueError("budget_chars tamsayı olmalı")
             res = vault.bootstrap_context(vr, sd, project=scope["project"], task_hint=a.get("task_hint"),
-                                          budget_chars=int(a.get("budget_chars") or 8000),
+                                          budget_chars=raw_budget,
                                           reranker=self.reranker,
                                           harness=effective_harness, tags=a.get("tags"))
             return _text(res["text"])

@@ -14,7 +14,7 @@ from pathlib import Path
 from .frontmatter import parse_markdown, parse_markdown_with_offset
 from .turkish import index_tokens
 
-SCHEMA_USER_VERSION = 3
+SCHEMA_USER_VERSION = 4
 PASSAGE_TARGET = 900
 _SKIP_DIRS = {".obsidian", ".git", "node_modules"}
 
@@ -81,8 +81,10 @@ CREATE TABLE IF NOT EXISTS doc_usage (
     doc_id TEXT PRIMARY KEY,
     search_hits INTEGER NOT NULL DEFAULT 0,
     bootstrap_hits INTEGER NOT NULL DEFAULT 0,
+    read_hits INTEGER NOT NULL DEFAULT 0,
     last_search_at TEXT,
     last_bootstrap_at TEXT,
+    last_read_at TEXT,
     last_hit_at TEXT NOT NULL
 );
 """
@@ -117,20 +119,29 @@ def connect(state_dir) -> sqlite3.Connection:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """v1 -> v2: pasaj duzeyinde proje sutunu. Arsiv belgeleri bir sonraki sync'te yeniden indekslenir."""
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(passages)")}
-    if "project" in cols:
+    """v1 -> v2: pasaj duzeyinde proje sutunu; v3 -> v4: doc_usage read_hits/last_read_at."""
+    p_cols = {r[1] for r in conn.execute("PRAGMA table_info(passages)")}
+    u_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_usage)")}
+    need_passages = "project" not in p_cols
+    need_read_hits = "read_hits" not in u_cols
+    need_last_read = "last_read_at" not in u_cols
+    if not (need_passages or need_read_hits or need_last_read):
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(passages)")}
-        if "project" not in cols:
+        p_cols = {r[1] for r in conn.execute("PRAGMA table_info(passages)")}
+        if "project" not in p_cols:
             conn.execute("ALTER TABLE passages ADD COLUMN project TEXT")
             conn.execute(
                 "UPDATE passages SET project = (SELECT d.project FROM documents d WHERE d.doc_id = passages.doc_id)"
             )
             # (mtime_ns, size) eslesmesini bozarak arsivin bolum bazli proje etiketleriyle yeniden indekslenmesini zorla
             conn.execute("UPDATE documents SET mtime_ns = -1 WHERE doc_id LIKE 'archive/%'")
+        u_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_usage)")}
+        if "read_hits" not in u_cols:
+            conn.execute("ALTER TABLE doc_usage ADD COLUMN read_hits INTEGER NOT NULL DEFAULT 0")
+        if "last_read_at" not in u_cols:
+            conn.execute("ALTER TABLE doc_usage ADD COLUMN last_read_at TEXT")
     except BaseException:
         conn.execute("ROLLBACK")
         raise
@@ -162,21 +173,27 @@ def log_event(conn, action: str, doc_id: str, sha256: str | None = None, actor: 
     )
 
 
+_USAGE_COLS = {
+    "search": ("search_hits", "last_search_at"),
+    "bootstrap": ("bootstrap_hits", "last_bootstrap_at"),
+    "read": ("read_hits", "last_read_at"),
+}
+
+
 def record_usage(conn: sqlite3.Connection, doc_ids, source: str,
                  now: datetime | None = None, busy_timeout_ms: int = 150) -> int:
-    """search veya bootstrap cagrilarinda donen not kimliklerini state_dir'de sayar (kasa disi).
+    """search, bootstrap veya read cagrilarinda donen not kimliklerini state_dir'de sayar (kasa disi).
 
     En iyi caba (best-effort) telemetri oldugu icin kisa busy_timeout kullanir; baska yazici
     kilidi tutuyorsa okuma/arama islemini uzun sure bloklamaz.
     """
-    if source not in ("search", "bootstrap"):
+    if source not in _USAGE_COLS:
         return 0
     ids = list(dict.fromkeys(str(d) for d in (doc_ids or ()) if d))
     if not ids:
         return 0
     ts = (now.isoformat(timespec="seconds") if now is not None else _now())
-    col_cnt = "search_hits" if source == "search" else "bootstrap_hits"
-    col_ts = "last_search_at" if source == "search" else "last_bootstrap_at"
+    col_cnt, col_ts = _USAGE_COLS[source]
     sql = (
         f"INSERT INTO doc_usage(doc_id, {col_cnt}, {col_ts}, last_hit_at) VALUES (?, 1, ?, ?) "
         f"ON CONFLICT(doc_id) DO UPDATE SET "
