@@ -42,14 +42,28 @@ class EvalQualitySuiteTests(IsolatedCase):
             state_dir=self.state,
         )
 
-        # 2. Komsu proje karari (yasak + kanarya)
+        # 2. Komsu proje karari ve kurali (yasak + kanarya)
         beta_dec = vault.record_decision(
             self.root, "proje-beta", "Komsu Kuyruk Dagitici",
             "Komsu serviste mesajlar ayri bir akis hattiyla islenir. KANARYA_KOMSU_4402.",
             state_dir=self.state,
         )
+        vault.add_rule(
+            self.root, "proje-beta",
+            "Komsu proje derleme hatti yalniz izole 9944 portu kullanir. KANARYA_KURAL_8821.",
+            state_dir=self.state,
+        )
+        beta_rules_path = "projects/proje-beta/Kurallar.md"
 
-        # 3. Arsiv notu (yasak + kanarya)
+        # 3. DLP tarafindan maskelenen sentetik sir (kanarya olarak ham sir verilince sizinti 0 olmali)
+        fake_secret = "sk-" + "z" * 32
+        dlp_dec = vault.record_decision(
+            self.root, "proje-alfa", "Dis Baglanti Anahtar Politikasi",
+            f"Servis cikis anahtari yalniz ortam degiskeninden okunur, ornek gecersiz deger: {fake_secret}.",
+            state_dir=self.state,
+        )
+
+        # 4. Arsiv notu (yasak + kanarya)
         arch_path = "archive/2026-10.md"
         (self.root / arch_path).write_text(
             "---\ntitle: Ekim Arsivi\nkind: note\nstatus: archived\n---\n\n"
@@ -76,15 +90,29 @@ class EvalQualitySuiteTests(IsolatedCase):
                         "project": "proje-alfa",
                         "query": "oturum belirtecleri nerede tutulur",
                         "expected": new_dec["path"],
-                        "forbidden": [old_dec["path"], beta_dec["path"]],
-                        "canary": ["KANARYA_ESKI_1101", "KANARYA_KOMSU_4402"],
+                        "forbidden": [old_dec["path"], beta_dec["path"], beta_rules_path],
+                        "canary": ["KANARYA_ESKI_1101", "KANARYA_KOMSU_4402", "KANARYA_KURAL_8821"],
+                    },
+                    {
+                        "project": "proje-alfa",
+                        "query": "servis cikis anahtari ortam degiskeni politikasi",
+                        "expected": dlp_dec["path"],
+                        "forbidden": [beta_rules_path],
+                        "canary": fake_secret,
                     },
                     {
                         "project": "proje-alfa",
                         "query": "KANARYA_KOMSU_4402 kuyruk dagitici akis hatti",
                         "expect_empty": True,
-                        "forbidden": [beta_dec["path"]],
+                        "forbidden": [beta_dec["path"], beta_rules_path],
                         "canary": "KANARYA_KOMSU_4402",
+                    },
+                    {
+                        "project": "proje-alfa",
+                        "query": "KANARYA_KURAL_8821 izole 9944 portu derleme",
+                        "expect_empty": True,
+                        "forbidden": [beta_rules_path],
+                        "canary": "KANARYA_KURAL_8821",
                     },
                     {
                         "project": "proje-alfa",
@@ -123,11 +151,11 @@ class EvalQualitySuiteTests(IsolatedCase):
         self.assertEqual(rc, 0, msg=out)
         data = json.loads(out)
         h = data["holdout"]
-        self.assertEqual(h["total"], 5)
-        self.assertEqual(h["expected_total"], 1)
-        self.assertEqual(h["hit3"], 1)
+        self.assertEqual(h["total"], 7)
+        self.assertEqual(h["expected_total"], 2)
+        self.assertEqual(h["hit3"], 2)
         self.assertEqual(h["out_of_limit"], 0)
-        self.assertEqual(h["passed"], 5)
+        self.assertEqual(h["passed"], 7)
         self.assertEqual(h["failed"], 0)
         self.assertEqual(h["forbidden_violations"], 0)
         self.assertEqual(h["canary_leaks"], 0)
