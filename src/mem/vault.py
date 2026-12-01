@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from . import config, dlp, store
+from . import config, dlp, harness as harness_mod, store
 from .config import VAULT_SCOPE
 from .frontmatter import dump_markdown, parse_markdown
 from .lock import (
@@ -874,13 +874,15 @@ def _split_harness_tags(tags: set[str]) -> tuple[set[str], set[str]]:
     return harness_tags, topic_tags
 
 
-def _norm_caller_harness(harness: str | None) -> str | None:
+def _caller_harness_tags(harness: str | None) -> set[str] | None:
+    """Cagiranin harness adini {harness-<tam-ad>, harness-<aile>} kumesine cevirir (yoksa/mcp ise None)."""
     if not harness or not str(harness).strip():
         return None
     h = slugify(str(harness).strip(), 55)
     if not h or h == "mcp":
         return None
-    return f"harness-{h}"
+    fam = slugify(harness_mod.harness_family(h), 55)
+    return {f"harness-{h}", f"harness-{fam}"}
 
 
 def _filter_global_rules(grules: str, root: Path, slug: str | None,
@@ -891,7 +893,7 @@ def _filter_global_rules(grules: str, root: Path, slug: str | None,
     proj_info = next((p for p in all_projects if p.get("slug") == slug), None) or {} if slug else {}
     raw_proj_tags = ({slugify(t, 63) for t in (proj_info.get("tags") or []) if t} | {slug}) if slug else set()
     caller_tags = set(_normalize_tags(tags)) if tags is not None else set()
-    caller_h = _norm_caller_harness(harness)
+    caller_h_tags = _caller_harness_tags(harness)
     lines = grules.split("\n")
     parsed_rule_tags: list[set[str] | None] = []
     for ln in lines:
@@ -915,7 +917,7 @@ def _filter_global_rules(grules: str, root: Path, slug: str | None,
         if rtags_raw is not None:
             rtags = _expand_tag_set(rtags_raw, legacy_map, exact_slugs)
             htags, ttags = _split_harness_tags(rtags)
-            if htags and caller_h is not None and caller_h not in htags:
+            if htags and caller_h_tags is not None and not (htags & caller_h_tags):
                 hidden_rules += 1
                 continue
             if slug is not None and ttags and not (ttags & proj_tags):
@@ -937,10 +939,10 @@ def _filter_project_rules(prules: str, slug: str,
     """Proje kurallarini harness:* etiketi ve (acikca verilmisse) oturum tags listesiyle filtreler.
 
     tags=None iken konu etiketleri (or. {tags: docker, qa}) sessizce gizlenmez; yalniz
-    harness:<ad> etiketli kurallar baska bir istemciye gizlenir.
+    harness:<ad> etiketli kurallar baska bir istemci/aileye gizlenir.
     """
-    caller_h = _norm_caller_harness(harness)
-    if caller_h is None and tags is None:
+    caller_h_tags = _caller_harness_tags(harness)
+    if caller_h_tags is None and tags is None:
         return prules
     caller_tags = set(_normalize_tags(tags)) if tags is not None else None
     lines = prules.split("\n")
@@ -951,7 +953,7 @@ def _filter_project_rules(prules: str, slug: str,
         if rm and rm.group(1):
             rtags = {slugify(x.strip(), 63) for x in rm.group(1).split(",") if x.strip()}
             htags, ttags = _split_harness_tags(rtags)
-            if htags and caller_h is not None and caller_h not in htags:
+            if htags and caller_h_tags is not None and not (htags & caller_h_tags):
                 hidden_rules += 1
                 continue
             if caller_tags is not None and ttags and not (ttags & caller_tags):
