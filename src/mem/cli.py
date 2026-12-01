@@ -347,6 +347,37 @@ def cmd_session_undo(args) -> int:
     return EXIT_OK
 
 
+def cmd_audit(args) -> int:
+    root, sd = _vault_ctx(args)
+    scope = _scope_or_exit(args, root)
+    if scope["status"] != "ok":
+        return _unregistered(args, scope)
+    res = vault.audit_memory(root, project=scope["project"], state_dir=sd)
+    sm = res["summary"]
+    lines = [
+        f"Hafıza doğruluk denetimi (salt okuma, taranan={res['scanned_docs']}): "
+        f"kırık bağlantı={sm['broken_links']}, eskimiş={sm['stale_completed']}, doğrulanamadı={sm['unverified']}"
+    ]
+    if res["broken_links"]:
+        lines.append("\n## Kırık bağlantılar")
+        for b in res["broken_links"]:
+            lines.append(f"- {b['doc_id']}:{b['line']} → {b['target']} ({b['link_type']})")
+    if res["stale_completed"]:
+        lines.append("\n## Eskimiş (sonradan tamamlanma kanıtı var)")
+        for s in res["stale_completed"]:
+            ids = ", ".join(s["matched_ids"])
+            lines.append(
+                f"- {s['doc_id']}:{s['line']} — {s['text']} "
+                f"[eşleşen: {ids}; kanıt: {s['evidence_path']} ({s['evidence_date'] or '-'}) — {s['evidence_excerpt']}]"
+            )
+    if res["unverified"]:
+        lines.append("\n## Doğrulanamadı")
+        for u in res["unverified"]:
+            lines.append(f"- {u['doc_id']}:{u['line']} — {u['text']} ({u['reason']})")
+    _out(args, res, "\n".join(lines))
+    return EXIT_OK
+
+
 def cmd_sync(args) -> int:
     root, sd = _vault_ctx(args)
     res = vault.sync_index(root, sd)
@@ -976,6 +1007,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("doctor", parents=[common], help="kurulum sağlık denetimi")
     s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("audit", parents=[common, scoped],
+                       help="salt okunur içerik denetimi (kırık bağlantılar + iş/PR tamamlanma kanıtı)")
+    s.set_defaults(func=cmd_audit)
 
     s = sub.add_parser("setup", parents=[common, advisor_opt],
                        help="tek komutta kurulum/güncelleme (kasa + proje + istemci + skill)")

@@ -124,6 +124,11 @@ TOOLS = [
         "description": "Belirtilen oturum için salt okunur geri alma planı (önizleme) üretir; hiçbir dosyaya dokunmaz.",
         "inputSchema": _obj({"session_id": _STR, "harness": _STR, **_SCOPE_PROPS}, ["session_id"]),
     },
+    {
+        "name": "memory_audit",
+        "description": "Yalnız kullanıcı istediğinde çağır: hafızadaki kırık bağlantıları ve aynı iş/PR kimliği için sonradan gelmiş tamamlanma kanıtlarını salt okunur denetler; hiçbir dosyaya yazmaz.",
+        "inputSchema": _obj({**_SCOPE_PROPS}, []),
+    },
 ]
 
 PROMPTS = {
@@ -391,6 +396,8 @@ class McpServer:
                 vr, _req(a, "session_id"), harness=a.get("harness"),
                 project=slug, state_dir=sd,
             ))
+        if name == "memory_audit":
+            return _text(vault.audit_memory(vr, project=slug, state_dir=sd))
         raise KeyError(name)
 
     # --- JSON-RPC

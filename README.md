@@ -355,6 +355,9 @@ Bir oturumun hangi notları değiştirdiğini ve geri alma önizlemesini dosyala
 - **`memory_session_writes`:** `cwd`, isteğe bağlı `session_id`, `harness`, `limit`, `project`. Oturum verilmezse son oturumları özetler; verilirse her notun yedek durumunu ve sonradan başka oturum/dış değişiklik olup olmadığını gösterir.
 - **`memory_session_undo`:** `cwd`, `session_id` *(zorunlu)*, isteğe bağlı `harness`, `project`. Yalnız geri alma planı üretir (`applied: false`), hiçbir dosyaya dokunmaz.
 
+### `memory_audit` (İsteğe Bağlı, Salt Okunur)
+Yalnız kullanıcı istediğinde hafızadaki kırık bağlantıları (`[[WikiLink]]` ve yerel Markdown bağlantıları; kod blokları hariç) ve aynı iş/PR kimliği için sonradan gelmiş tamamlanma kanıtlarını (`eskimiş` / `doğrulanamadı`) denetler. Hiçbir dosyaya yazmaz.
+
 ### Hazır MCP Prompt'ları
 `prompts/list` ve `prompts/get` destekleyen istemcilerde (ör. Devin `/mcp__mem__*`, Claude):
 - **`start`** (`task`): Oturumu `memory_bootstrap` ile başlatır.
@@ -394,6 +397,7 @@ python mem.py patch projects/order-service/Order-Service.md --cwd /dev/order-ser
 python mem.py finish --cwd /dev/order-service --summary "İade akışı tamamlandı" --thread "Yük testi yapılacak" --close-thread t:a1b2c3 --session oturum-01 --harness cli
 python mem.py session-writes --cwd /dev/order-service [--session oturum-01] [--harness cli]
 python mem.py session-undo --cwd /dev/order-service --session oturum-01 [--harness cli]
+python mem.py audit --cwd /dev/order-service
 python mem.py compact --profile personal --days 14 [--project order-service] [--dry-run]
 python mem.py sync --profile personal
 
