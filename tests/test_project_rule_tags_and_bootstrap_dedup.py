@@ -95,6 +95,52 @@ class ProjectRuleTagsAndBootstrapDedupTests(IsolatedCase):
             self.assertIn("Astra merge sınırı.", open_res["text"])
             self.assertIn("Genel Claude notu.", open_res["text"])
 
+    def test_harness_family_matches_claude_desktop_to_claude_but_keeps_exact_exclusive(self) -> None:
+        vault.add_rule(
+            self.root, "demo", "Claude ailesi proje kuralı.",
+            tags=["harness-claude"], state_dir=self.state,
+        )
+        vault.add_rule(
+            self.root, "demo", "Yalnız Claude Desktop proje kuralı.",
+            tags=["harness-claude-desktop"], state_dir=self.state,
+        )
+        vault.add_rule(
+            self.root, "demo", "Codex proje kuralı.",
+            tags=["harness-codex"], state_dir=self.state,
+        )
+        vault.add_rule(
+            self.root, "global", "Claude ailesi genel kuralı.",
+            tags=["harness-claude"], state_dir=self.state,
+        )
+        vault.add_rule(
+            self.root, "global", "Yalnız Claude Desktop genel kuralı.",
+            tags=["harness-claude-desktop"], state_dir=self.state,
+        )
+
+        # claude-desktop: hem harness-claude (aile) hem harness-claude-desktop (tam ad) gorunur; codex gizlenir
+        cd_res = vault.bootstrap_context(self.root, self.state, cwd=self.repo, harness="claude-desktop")
+        self.assertIn("Claude ailesi proje kuralı.", cd_res["text"])
+        self.assertIn("Yalnız Claude Desktop proje kuralı.", cd_res["text"])
+        self.assertIn("Claude ailesi genel kuralı.", cd_res["text"])
+        self.assertIn("Yalnız Claude Desktop genel kuralı.", cd_res["text"])
+        self.assertNotIn("Codex proje kuralı.", cd_res["text"])
+
+        # claude: yalniz harness-claude gorunur; harness-claude-desktop ve harness-codex gizlenir
+        c_res = vault.bootstrap_context(self.root, self.state, cwd=self.repo, harness="claude")
+        self.assertIn("Claude ailesi proje kuralı.", c_res["text"])
+        self.assertIn("Claude ailesi genel kuralı.", c_res["text"])
+        self.assertNotIn("Yalnız Claude Desktop proje kuralı.", c_res["text"])
+        self.assertNotIn("Yalnız Claude Desktop genel kuralı.", c_res["text"])
+        self.assertNotIn("Codex proje kuralı.", c_res["text"])
+
+        # Harness verilmeden veya 'mcp' ile hicbir kural gizlenmez
+        for h in (None, "mcp"):
+            raw = vault.bootstrap_context(self.root, self.state, cwd=self.repo, harness=h)
+            self.assertIn("Claude ailesi proje kuralı.", raw["text"])
+            self.assertIn("Yalnız Claude Desktop proje kuralı.", raw["text"])
+            self.assertIn("Codex proje kuralı.", raw["text"])
+            self.assertIn("Yalnız Claude Desktop genel kuralı.", raw["text"])
+
     def test_bootstrap_strips_duplicate_open_threads_from_last_session_only_in_output(self) -> None:
         vault.finish_session(
             self.root, self.repo, "İlk görev tamamlandı.",

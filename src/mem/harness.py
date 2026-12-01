@@ -16,6 +16,14 @@ BLOCK_END = "<!-- mem-bridge:end -->"
 TOML_START = "# mem-bridge:start"
 TOML_END = "# mem-bridge:end"
 HARNESSES = ("devin", "antigravity", "claude", "claude-desktop", "codex")
+HARNESS_FAMILY: dict[str, str] = {
+    "claude-desktop": "claude",
+}
+
+
+def harness_family(name: str) -> str:
+    """Istemci adini arac ailesine esler (tabloda yoksa kendi adini dondurur)."""
+    return HARNESS_FAMILY.get(name, name)
 
 RULE_BLOCK = f"""{BLOCK_START}
 ## Hafıza (mem) köprüsü
