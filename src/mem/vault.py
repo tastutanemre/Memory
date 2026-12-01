@@ -3256,7 +3256,11 @@ def session_writes(
 
     matched_all = [r for r in all_rows if _match_session_row(r, str(session_id), harness)]
     matched = [r for r in matched_all if _doc_visible_in_scope(r["doc_id"], r.get("project"), project)]
-    out_of_scope_writes = len(matched_all) - len(matched)
+    out_of_scope_writes = sum(
+        1 for r in matched_all
+        if not _doc_visible_in_scope(r["doc_id"], r.get("project"), project)
+        and (project is None or r.get("project") == project)
+    )
     pairs = sorted({(r["session"], r.get("harness") or r.get("actor") or "mcp") for r in matched})
     if not pairs:
         return {
@@ -3304,7 +3308,11 @@ def session_undo_preview(
     all_rows = writelog.load_writelog(ctx.state_dir, now=_now())
     matched_all = [r for r in all_rows if _match_session_row(r, str(session_id), harness)]
     matched = [r for r in matched_all if _doc_visible_in_scope(r["doc_id"], r.get("project"), project)]
-    out_of_scope_writes = len(matched_all) - len(matched)
+    out_of_scope_writes = sum(
+        1 for r in matched_all
+        if not _doc_visible_in_scope(r["doc_id"], r.get("project"), project)
+        and (project is None or r.get("project") == project)
+    )
     pairs = sorted({(r["session"], r.get("harness") or r.get("actor") or "mcp") for r in matched})
     if len(pairs) > 1:
         labels = ", ".join(f"{s} ({h})" for s, h in pairs)

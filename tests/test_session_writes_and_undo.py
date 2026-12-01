@@ -253,9 +253,18 @@ class SessionWritesAndUndoTests(IsolatedCase):
         )
         own_w = vault.session_writes(v, session_id="rec-patch-sess", harness="claude", project="long-a", state_dir=s)
         self.assertEqual([n["doc_id"] for n in own_w["notes"]], [rec_id])
+        # Neighbor project MUST see 0 notes AND 0 out_of_scope_writes (no cross-project count leak)
         neighbor_w = vault.session_writes(v, session_id="rec-patch-sess", harness="claude", project="long-b", state_dir=s)
         self.assertEqual(neighbor_w["notes"], [])
-        self.assertEqual(neighbor_w["out_of_scope_writes"], 1)
+        self.assertEqual(neighbor_w["out_of_scope_writes"], 0)
+
+        # Own project's rule removal writes to archive/YYYY-MM.md -> counted in own out_of_scope_writes, 0 in neighbor
+        vault.add_rule(v, "long-a", "Arşivlenecek geçici kural", session_id="arch-sess", harness="claude", state_dir=s)
+        vault.add_rule(v, "long-a", "Arşivlenecek geçici kural", remove=True, session_id="arch-sess", harness="claude", state_dir=s)
+        arch_own = vault.session_writes(v, session_id="arch-sess", harness="claude", project="long-a", state_dir=s)
+        self.assertEqual(arch_own["out_of_scope_writes"], 1)
+        arch_neighbor = vault.session_writes(v, session_id="arch-sess", harness="claude", project="long-b", state_dir=s)
+        self.assertEqual(arch_neighbor["out_of_scope_writes"], 0)
 
     def test_mcp_default_session_id_rotation_and_writelog_failure_warning(self):
         v, s = self.make_vault("personal")
