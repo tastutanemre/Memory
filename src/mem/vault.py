@@ -2917,8 +2917,32 @@ def list_search_misses(vault_root, project: str | None = None) -> list[dict]:
     return out
 
 
+def _str_list(val) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, list):
+        out: list[str] = []
+        for item in val:
+            s = str(item or "").strip()
+            if s:
+                out.append(s)
+        return out
+    return []
+
+
 def _load_holdout_cases(path: Path, project: str | None = None) -> list[dict]:
-    """Harici holdout/taban JSON soru setini (standart veya sorular[] bicimi) yukler."""
+    """Harici holdout/taban JSON soru setini (standart veya sorular[] bicimi) yukler.
+
+    Desteklenen kalite iddialari (istege bagli):
+      - expected / hedef: ilk-3'te donmesi beklenen kasa-ici goreli belge yolu
+      - forbidden / yasak: sonuclar arasinda HIC donmemesi gereken belge yolu veya listesi
+      - canary / kanarya: donen hicbir belgede/ozette gecmemesi gereken kanarya metni veya listesi
+      - expect_empty / bos_bekle: sonuc listesinin bos donmesi gerektigi (cevaplanamaz soru)
+      - tags / etiketler: arama suzgeci icin etiket listesi
+    """
     data = json.loads(path.read_text(encoding="utf-8"))
     raw_cases: list[dict] = []
     if isinstance(data, list):
@@ -2932,21 +2956,43 @@ def _load_holdout_cases(path: Path, project: str | None = None) -> list[dict]:
                     continue
                 proj = s.get("proje") or s.get("project")
                 hedef = s.get("hedef") or s.get("expected")
+                extra = {
+                    k: s[k]
+                    for k in ("forbidden", "yasak", "canary", "kanarya", "expect_empty", "bos_bekle", "tags", "etiketler")
+                    if k in s
+                }
                 for kind in ("yakin", "serbest"):
                     if s.get(kind):
-                        raw_cases.append({"project": proj, "query": s[kind], "expected": hedef, "kind": kind})
+                        raw_cases.append({"project": proj, "query": s[kind], "expected": hedef, "kind": kind, **extra})
                 if s.get("query") and not s.get("yakin") and not s.get("serbest"):
-                    raw_cases.append({"project": proj, "query": s["query"], "expected": hedef})
+                    raw_cases.append({"project": proj, "query": s["query"], "expected": hedef, **extra})
     out: list[dict] = []
     for c in raw_cases:
         q = str(c.get("query") or "").strip()
-        exp = str(c.get("expected") or "").strip()
-        if not q or not exp:
+        exp_raw = str(c.get("expected") or c.get("hedef") or "").strip()
+        exp = _check_note_path(exp_raw) if exp_raw else None
+        forb_raw = c.get("forbidden") if c.get("forbidden") is not None else c.get("yasak")
+        forbidden = [_check_note_path(p) for p in _str_list(forb_raw)]
+        canary_raw = c.get("canary") if c.get("canary") is not None else c.get("kanarya")
+        canaries = _str_list(canary_raw)
+        expect_empty = bool(c.get("expect_empty") or c.get("bos_bekle"))
+        tags_raw = c.get("tags") if c.get("tags") is not None else c.get("etiketler")
+        tags = _str_list(tags_raw)
+        if not q or (exp is None and not expect_empty and not forbidden and not canaries):
             continue
-        proj = c.get("project") or project
+        proj = c.get("project") or c.get("proje") or project
         if project and proj != project:
             continue
-        out.append({"project": proj, "query": q, "expected": _check_note_path(exp), "kind": c.get("kind")})
+        out.append({
+            "project": proj,
+            "query": q,
+            "expected": exp,
+            "kind": c.get("kind"),
+            "forbidden": forbidden,
+            "canaries": canaries,
+            "expect_empty": expect_empty,
+            "tags": tags,
+        })
     return out
 
 
@@ -2958,7 +3004,7 @@ def eval_search_misses(
     state_dir=None,
     reranker=None,
 ) -> dict:
-    """Kayitli kacan aramalari ve (verilmisse) ayri holdout soru setini olcer (doc_usage sayacini etkilemez)."""
+    """Kayitli kacan aramalari ve (verilmisse) ayri holdout/kalite soru setini olcer (doc_usage sayacini etkilemez)."""
     ctx = _ctx(vault_root, state_dir)
     cap = max(3, int(limit))
     misses = list_search_misses(ctx.vault_root, project=project)
@@ -2969,17 +3015,54 @@ def eval_search_misses(
         store.sync_vault(conn, ctx.vault_root)
         syn_groups = config.load_synonyms(ctx.vault_root)
         gate_reranker = _gate_external(ctx, reranker)
+        body_cache: dict[str, str] = {}
 
-        def _eval_one(proj: str | None, query: str, expected: str, initial_rank=None, kind=None) -> dict:
+        def _hit_full_text(hit: dict) -> str:
+            doc_id = str(hit.get("doc_id") or "")
+            parts = [
+                doc_id,
+                str(hit.get("title") or ""),
+                str(hit.get("heading_path") or ""),
+                str(hit.get("snippet") or ""),
+            ]
+            if doc_id:
+                if doc_id not in body_cache:
+                    try:
+                        full = Path(_fs_path(resolve_in_vault(ctx.vault_root, doc_id)))
+                        body_cache[doc_id] = full.read_text(encoding="utf-8", errors="replace") if full.is_file() else ""
+                    except (OSError, PathTraversalError, VaultError):
+                        body_cache[doc_id] = ""
+                if body_cache[doc_id]:
+                    parts.append(body_cache[doc_id])
+            return "\n".join(parts)
+
+        def _eval_one(
+            proj: str | None,
+            query: str,
+            expected: str | None,
+            initial_rank=None,
+            kind=None,
+            *,
+            is_holdout: bool = False,
+            forbidden: list[str] | tuple[str, ...] = (),
+            canaries: list[str] | tuple[str, ...] = (),
+            expect_empty: bool = False,
+            tags: list[str] | tuple[str, ...] = (),
+        ) -> dict:
             hits = search_vault(
                 conn, query, project=proj, limit=cap,
                 reranker=gate_reranker, synonym_groups=syn_groups,
+                tags=list(tags) if tags else None,
             )
             ids = [r["doc_id"] for r in hits]
-            rank = (ids.index(expected) + 1) if expected in ids else None
-            hit3 = rank is not None and rank <= 3
+            if expected:
+                rank = (ids.index(expected) + 1) if expected in ids else None
+                hit3: bool | None = rank is not None and rank <= 3
+            else:
+                rank = None
+                hit3 = None
             candidates: list[str] = []
-            if not hit3:
+            if expected and not hit3:
                 try:
                     full = Path(_fs_path(resolve_in_vault(ctx.vault_root, expected)))
                     if full.is_file():
@@ -2988,7 +3071,7 @@ def eval_search_misses(
                         candidates = missing_query_terms(query, str(em.get("title") or "") + "\n" + eb)
                 except (OSError, PathTraversalError, VaultError):
                     pass
-            row = {
+            row: dict = {
                 "project": proj,
                 "query": query,
                 "expected": expected,
@@ -2997,10 +3080,30 @@ def eval_search_misses(
                 "top3": ids[:3],
                 "synonym_candidates": candidates,
             }
-            if initial_rank is not None or kind is None:
+            if initial_rank is not None or (not is_holdout and kind is None):
                 row["initial_rank"] = initial_rank
             if kind is not None:
                 row["kind"] = kind
+            if is_holdout:
+                forb_set = set(forbidden)
+                forbidden_hits = [doc_id for doc_id in ids if doc_id in forb_set]
+                canary_leaks: list[str] = []
+                if canaries and hits:
+                    haystacks = [_hit_full_text(h) for h in hits]
+                    hay_low = [t.lower() for t in haystacks]
+                    hay_fold = [fold_tr(t) for t in haystacks]
+                    for cn in canaries:
+                        cn_low = cn.lower()
+                        cn_fold = fold_tr(cn)
+                        if any((cn_low in tl) or (cn_fold and cn_fold in tf) for tl, tf in zip(hay_low, hay_fold)):
+                            canary_leaks.append(cn)
+                empty_ok = (len(hits) == 0) if expect_empty else True
+                expected_ok = True if expected is None else bool(hit3)
+                row["actual_count"] = len(hits)
+                row["expect_empty"] = expect_empty
+                row["forbidden_hits"] = forbidden_hits
+                row["canary_leaks"] = canary_leaks
+                row["passed"] = expected_ok and empty_ok and not forbidden_hits and not canary_leaks
             return row
 
         miss_rows = [
@@ -3019,14 +3122,32 @@ def eval_search_misses(
         holdout_summary = None
         if holdout_cases is not None:
             h_rows = [
-                _eval_one(c.get("project"), c["query"], c["expected"], kind=c.get("kind"))
+                _eval_one(
+                    c.get("project"),
+                    c["query"],
+                    c.get("expected"),
+                    kind=c.get("kind"),
+                    is_holdout=True,
+                    forbidden=c.get("forbidden") or (),
+                    canaries=c.get("canaries") or (),
+                    expect_empty=bool(c.get("expect_empty")),
+                    tags=c.get("tags") or (),
+                )
                 for c in holdout_cases
             ]
-            h_hit3 = sum(1 for r in h_rows if r["hit3"])
+            h_expected_total = sum(1 for r in h_rows if r["expected"])
+            h_hit3 = sum(1 for r in h_rows if r["expected"] and r["hit3"])
+            h_passed = sum(1 for r in h_rows if r["passed"])
             holdout_summary = {
                 "total": len(h_rows),
+                "expected_total": h_expected_total,
                 "hit3": h_hit3,
-                "out_of_limit": sum(1 for r in h_rows if r["rank"] is None),
+                "out_of_limit": sum(1 for r in h_rows if r["expected"] and r["rank"] is None),
+                "passed": h_passed,
+                "failed": len(h_rows) - h_passed,
+                "forbidden_violations": sum(1 for r in h_rows if r["forbidden_hits"]),
+                "canary_leaks": sum(1 for r in h_rows if r["canary_leaks"]),
+                "unexpected_non_empty": sum(1 for r in h_rows if r["expect_empty"] and r["actual_count"] > 0),
                 "rows": h_rows,
             }
     finally:

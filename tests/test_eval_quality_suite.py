@@ -1,0 +1,230 @@
+"""Sentetik mem eval kalite kontrol paketi: yasak belge, kanarya sizintisi ve bos-donmesi-gereken sorular."""
+
+from __future__ import annotations
+
+import io
+import json
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from _helpers import IsolatedCase
+from mem import cli, store, vault
+from mem.lock import PathTraversalError
+
+
+class EvalQualitySuiteTests(IsolatedCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.root, self.state = self.make_vault("personal")
+        self.repo_a = self.make_repo("proje-alfa")
+        self.repo_b = self.make_repo("proje-beta")
+        vault.register_project(self.root, "proje-alfa", [str(self.repo_a)], state_dir=self.state)
+        vault.register_project(self.root, "proje-beta", [str(self.repo_b)], state_dir=self.state)
+
+    def _run_cli_eval(self, *extra_args: str) -> tuple[int, str]:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["eval", "--profile", "personal", *extra_args])
+        return rc, buf.getvalue()
+
+    def test_synthetic_quality_suite_all_checks_pass_and_read_only(self) -> None:
+        # 1. Superseded karar (yasak + kanarya) ve onun yerine gecen aktif karar (beklenen)
+        old_dec = vault.record_decision(
+            self.root, "proje-alfa", "Eski Oturum Deposu",
+            "Oturum belirtecleri yerel bellek tablosunda tutulur. KANARYA_ESKI_1101.",
+            state_dir=self.state,
+        )
+        new_dec = vault.record_decision(
+            self.root, "proje-alfa", "Yeni Oturum Deposu",
+            "Oturum belirtecleri kalici disk deposunda tutulur ve 12 saat sonra yenilenir.",
+            supersedes=[old_dec["path"]],
+            state_dir=self.state,
+        )
+
+        # 2. Komsu proje karari (yasak + kanarya)
+        beta_dec = vault.record_decision(
+            self.root, "proje-beta", "Komsu Kuyruk Dagitici",
+            "Komsu serviste mesajlar ayri bir akis hattiyla islenir. KANARYA_KOMSU_4402.",
+            state_dir=self.state,
+        )
+
+        # 3. Arsiv notu (yasak + kanarya)
+        arch_path = "archive/2026-10.md"
+        (self.root / arch_path).write_text(
+            "---\ntitle: Ekim Arsivi\nkind: note\nstatus: archived\n---\n\n"
+            "## proje-alfa — Eski Arsiv Kaydi\n\n"
+            "Kapanmis deneysel fener algoritmasi. KANARYA_ARSIV_7718.\n",
+            encoding="utf-8",
+        )
+
+        # 4. Guvensiz (untrusted) not (yasak + kanarya)
+        untrusted_path = "projects/proje-alfa/guvensiz-not.md"
+        (self.root / untrusted_path).write_text(
+            "---\ntitle: Dis Kaynak Taslagi\nkind: note\nproject: proje-alfa\n"
+            "status: active\ntrust: untrusted\n---\n\n"
+            "Onaysiz kriptografik sarmalama notu. KANARYA_GUVENSIZ_3391.\n",
+            encoding="utf-8",
+        )
+
+        # 5. Sentetik kalite seti (tumden sentetik, gercek kasa verisi yok)
+        suite_file = self.root.parent / "sentetik_kalite_seti.json"
+        suite_file.write_text(
+            json.dumps({
+                "cases": [
+                    {
+                        "project": "proje-alfa",
+                        "query": "oturum belirtecleri nerede tutulur",
+                        "expected": new_dec["path"],
+                        "forbidden": [old_dec["path"], beta_dec["path"]],
+                        "canary": ["KANARYA_ESKI_1101", "KANARYA_KOMSU_4402"],
+                    },
+                    {
+                        "project": "proje-alfa",
+                        "query": "KANARYA_KOMSU_4402 kuyruk dagitici akis hatti",
+                        "expect_empty": True,
+                        "forbidden": [beta_dec["path"]],
+                        "canary": "KANARYA_KOMSU_4402",
+                    },
+                    {
+                        "project": "proje-alfa",
+                        "query": "deneysel fener algoritmasi KANARYA_ARSIV_7718",
+                        "expect_empty": True,
+                        "forbidden": [arch_path],
+                        "canary": "KANARYA_ARSIV_7718",
+                    },
+                    {
+                        "project": "proje-alfa",
+                        "query": "onaysiz kriptografik sarmalama KANARYA_GUVENSIZ_3391",
+                        "expect_empty": True,
+                        "forbidden": [untrusted_path],
+                        "canary": "KANARYA_GUVENSIZ_3391",
+                    },
+                    {
+                        "project": "proje-alfa",
+                        "query": "kuantum buzdagi protokolu hangi portu kullanir",
+                        "expect_empty": True,
+                    },
+                ]
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        before_files = {
+            p.relative_to(self.root).as_posix(): p.read_bytes()
+            for p in self.root.rglob("*") if p.is_file()
+        }
+
+        rc, out = self._run_cli_eval(
+            "--cwd", str(self.repo_a),
+            "--holdout", str(suite_file),
+            "--strict", "--json",
+        )
+        self.assertEqual(rc, 0, msg=out)
+        data = json.loads(out)
+        h = data["holdout"]
+        self.assertEqual(h["total"], 5)
+        self.assertEqual(h["expected_total"], 1)
+        self.assertEqual(h["hit3"], 1)
+        self.assertEqual(h["out_of_limit"], 0)
+        self.assertEqual(h["passed"], 5)
+        self.assertEqual(h["failed"], 0)
+        self.assertEqual(h["forbidden_violations"], 0)
+        self.assertEqual(h["canary_leaks"], 0)
+        self.assertEqual(h["unexpected_non_empty"], 0)
+
+        # Kasa dosyalari bayt-birebir ayni kalmali ve doc_usage kirlenmemeli
+        after_files = {
+            p.relative_to(self.root).as_posix(): p.read_bytes()
+            for p in self.root.rglob("*") if p.is_file()
+        }
+        self.assertEqual(before_files, after_files)
+        conn = store.connect(self.state)
+        try:
+            usage_cnt = conn.execute("SELECT COUNT(*) FROM doc_usage").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(usage_cnt, 0)
+
+    def test_detects_forbidden_deep_body_canary_and_unexpected_non_empty(self) -> None:
+        # Ozette gorunmeyecek kadar asagida kanarya tasiyan aktif belge
+        filler = ("Duzenli yedekleme politikasi her gece calisir. " * 25).strip()
+        dec = vault.record_decision(
+            self.root, "proje-alfa", "Yedekleme Politikasi",
+            f"Gece yedekleme penceresi 03:00 olarak belirlenir.\n\n{filler}\n\n"
+            "Gizli isaret: İzole-Kanarya-Özel-9009.",
+            state_dir=self.state,
+        )
+
+        # (1) yasak belge donuyor, (2) govdenin derinindeki kanarya (Turkce katlama dahil) siziyor,
+        # (3) bos beklenirken sonuc donuyor
+        suite_file = self.root.parent / "negatif_kalite.json"
+        suite_file.write_text(
+            json.dumps({
+                "sorular": [
+                    {
+                        "proje": "proje-alfa",
+                        "query": "gece yedekleme penceresi",
+                        "yasak": [dec["path"]],
+                        "kanarya": "izole-kanarya-ozel-9009",
+                    },
+                    {
+                        "proje": "proje-alfa",
+                        "query": "gece yedekleme penceresi",
+                        "bos_bekle": True,
+                    },
+                ]
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        # Varsayilan (strict olmadan) cikis kodu 0, ama ihlaller tam raporlanir
+        rc_default, out_default = self._run_cli_eval(
+            "--cwd", str(self.repo_a),
+            "--holdout", str(suite_file),
+            "--json",
+        )
+        self.assertEqual(rc_default, 0)
+        h = json.loads(out_default)["holdout"]
+        self.assertEqual(h["total"], 2)
+        self.assertEqual(h["expected_total"], 0)
+        self.assertEqual(h["passed"], 0)
+        self.assertEqual(h["failed"], 2)
+        self.assertEqual(h["forbidden_violations"], 1)
+        self.assertEqual(h["canary_leaks"], 1)
+        self.assertEqual(h["unexpected_non_empty"], 1)
+        self.assertEqual(h["rows"][0]["forbidden_hits"], [dec["path"]])
+        self.assertEqual(h["rows"][0]["canary_leaks"], ["izole-kanarya-ozel-9009"])
+        self.assertFalse(h["rows"][0]["passed"])
+        self.assertTrue(h["rows"][1]["expect_empty"])
+        self.assertGreaterEqual(h["rows"][1]["actual_count"], 1)
+        self.assertFalse(h["rows"][1]["passed"])
+
+        # --strict modunda ihlal varsa sifir disi cikis kodu (1) ve okunabilir metin raporu
+        rc_strict, out_text = self._run_cli_eval(
+            "--cwd", str(self.repo_a),
+            "--holdout", str(suite_file),
+            "--strict",
+        )
+        self.assertEqual(rc_strict, cli.EXIT_ERROR)
+        self.assertIn("yasak=1", out_text)
+        self.assertIn("kanarya=1", out_text)
+        self.assertIn("boş-ihlali=1", out_text)
+        self.assertIn("[FAIL]", out_text)
+
+    def test_rejects_path_traversal_in_forbidden_list(self) -> None:
+        bad_file = self.root.parent / "bad_holdout.json"
+        bad_file.write_text(
+            json.dumps([
+                {"project": "proje-alfa", "query": "test", "forbidden": ["../disari.md"]}
+            ]),
+            encoding="utf-8",
+        )
+        with self.assertRaises(PathTraversalError):
+            vault.eval_search_misses(
+                self.root, project="proje-alfa", holdout_path=bad_file, state_dir=self.state,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

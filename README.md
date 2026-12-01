@@ -320,7 +320,7 @@ Türkçe kök/ek duyarlı FTS5 BM25 + `[[WikiLink]]` graf yakınlığıyla arama
 ### `memory_search_miss`
 Arama beklenen notu kaçırdığında `(query, expected)` çiftini kasada `projects/<slug>/olcum/kacan-aramalar.jsonl` (kasa kapsamında `olcum/kacan-aramalar.jsonl`) dosyasına kaydeder; `.md` olmadığı için FTS5 indeksini kirletmez ama kasa yedeğine girer.
 - **Parametreler:** `query` *(zorunlu)*, `expected` *(zorunlu — beklenen notun kasa içi yolu)*, `note` *(isteğe bağlı)*, `cwd`, `project`.
-- **Davranış:** `expected` proje kapsamı dışındaysa veya yoksa reddedilir; `query`/`note` DLP kalkanından geçer; mükerrer çiftler tekrar yazılmaz. CLI karşılıkları: `mem miss` ve `mem eval [--project ...] [--holdout <json>]`.
+- **Davranış:** `expected` proje kapsamı dışındaysa veya yoksa reddedilir; `query`/`note` DLP kalkanından geçer; mükerrer çiftler tekrar yazılmaz. CLI karşılıkları: `mem miss` ve `mem eval [--project ...] [--holdout <json>] [--strict]`. Holdout JSON satırları isteğe bağlı kalite iddiaları taşıyabilir: `forbidden`/`yasak` (başka proje, `superseded`, arşiv veya `untrusted` belge hiç dönmemeli), `canary`/`kanarya` (dönen hiçbir belgede veya özette geçmemeli) ve `expect_empty`/`bos_bekle` (cevaplanamaz soru boş dönmeli). `--strict` ihlal veya kaçan varsa sıfır dışı çıkış kodu döndürür.
 
 ### `memory_read`
 Belirtilen notun tam içeriğini (veya isteğe bağlı `heading` / `start_line`–`end_line` ile yalnızca ilgili bölüm/satır aralığını), ayrıştırılmış frontmatter bilgisini ve güncel tam dosya `sha256` özetini döndürür.
