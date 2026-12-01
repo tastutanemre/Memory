@@ -163,8 +163,12 @@ def log_event(conn, action: str, doc_id: str, sha256: str | None = None, actor: 
 
 
 def record_usage(conn: sqlite3.Connection, doc_ids, source: str,
-                 now: datetime | None = None) -> int:
-    """search veya bootstrap cagrilarinda donen not kimliklerini state_dir'de sayar (kasa disi)."""
+                 now: datetime | None = None, busy_timeout_ms: int = 150) -> int:
+    """search veya bootstrap cagrilarinda donen not kimliklerini state_dir'de sayar (kasa disi).
+
+    En iyi caba (best-effort) telemetri oldugu icin kisa busy_timeout kullanir; baska yazici
+    kilidi tutuyorsa okuma/arama islemini uzun sure bloklamaz.
+    """
     if source not in ("search", "bootstrap"):
         return 0
     ids = list(dict.fromkeys(str(d) for d in (doc_ids or ()) if d))
@@ -180,8 +184,13 @@ def record_usage(conn: sqlite3.Connection, doc_ids, source: str,
         f"last_hit_at = CASE WHEN excluded.last_hit_at > doc_usage.last_hit_at "
         f"THEN excluded.last_hit_at ELSE doc_usage.last_hit_at END"
     )
-    with transaction(conn):
-        conn.executemany(sql, [(d, ts, ts) for d in ids])
+    prev_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute(f"PRAGMA busy_timeout={max(0, int(busy_timeout_ms))}")
+    try:
+        with transaction(conn):
+            conn.executemany(sql, [(d, ts, ts) for d in ids])
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={int(prev_timeout)}")
     return len(ids)
 
 
