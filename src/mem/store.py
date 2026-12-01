@@ -14,7 +14,7 @@ from pathlib import Path
 from .frontmatter import parse_markdown
 from .turkish import index_tokens
 
-SCHEMA_USER_VERSION = 2
+SCHEMA_USER_VERSION = 3
 PASSAGE_TARGET = 900
 _SKIP_DIRS = {".obsidian", ".git", "node_modules"}
 
@@ -76,6 +76,14 @@ CREATE TABLE IF NOT EXISTS events (
     sha256 TEXT,
     actor TEXT,
     detail_json TEXT
+);
+CREATE TABLE IF NOT EXISTS doc_usage (
+    doc_id TEXT PRIMARY KEY,
+    search_hits INTEGER NOT NULL DEFAULT 0,
+    bootstrap_hits INTEGER NOT NULL DEFAULT 0,
+    last_search_at TEXT,
+    last_bootstrap_at TEXT,
+    last_hit_at TEXT NOT NULL
 );
 """
 
@@ -152,6 +160,38 @@ def log_event(conn, action: str, doc_id: str, sha256: str | None = None, actor: 
         "INSERT INTO events(ts, action, doc_id, sha256, actor, detail_json) VALUES (?,?,?,?,?,?)",
         (_now(), action, doc_id, sha256, actor, json.dumps(detail, ensure_ascii=False) if detail else None),
     )
+
+
+def record_usage(conn: sqlite3.Connection, doc_ids, source: str,
+                 now: datetime | None = None, busy_timeout_ms: int = 150) -> int:
+    """search veya bootstrap cagrilarinda donen not kimliklerini state_dir'de sayar (kasa disi).
+
+    En iyi caba (best-effort) telemetri oldugu icin kisa busy_timeout kullanir; baska yazici
+    kilidi tutuyorsa okuma/arama islemini uzun sure bloklamaz.
+    """
+    if source not in ("search", "bootstrap"):
+        return 0
+    ids = list(dict.fromkeys(str(d) for d in (doc_ids or ()) if d))
+    if not ids:
+        return 0
+    ts = (now.isoformat(timespec="seconds") if now is not None else _now())
+    col_cnt = "search_hits" if source == "search" else "bootstrap_hits"
+    col_ts = "last_search_at" if source == "search" else "last_bootstrap_at"
+    sql = (
+        f"INSERT INTO doc_usage(doc_id, {col_cnt}, {col_ts}, last_hit_at) VALUES (?, 1, ?, ?) "
+        f"ON CONFLICT(doc_id) DO UPDATE SET "
+        f"{col_cnt} = {col_cnt} + 1, {col_ts} = excluded.{col_ts}, "
+        f"last_hit_at = CASE WHEN excluded.last_hit_at > doc_usage.last_hit_at "
+        f"THEN excluded.last_hit_at ELSE doc_usage.last_hit_at END"
+    )
+    prev_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    conn.execute(f"PRAGMA busy_timeout={max(0, int(busy_timeout_ms))}")
+    try:
+        with transaction(conn):
+            conn.executemany(sql, [(d, ts, ts) for d in ids])
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={int(prev_timeout)}")
+    return len(ids)
 
 
 # ---------------------------------------------------------------- siniflandirma

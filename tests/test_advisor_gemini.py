@@ -460,9 +460,14 @@ class DecisionAdvisorTests(AdvisorBase):
         self.assertEqual(t2.calls, [])
 
     def test_fail_open_on_error_and_garbage(self):
-        for t in (FakeTransport(error=TimeoutError()), FakeTransport(lambda _r: {"answers": "x"}),
-                  FakeTransport(lambda _r: {"answers": {"commitment": "tentative"}})):
-            res = self.decide(self.advisor(t), title=f"K {len(t.calls)} {id(t)}", decision=f"Karar {id(t)}")
+        cases = (
+            (FakeTransport(error=TimeoutError()), "Ağ Zaman Aşımı", "Danışman zaman aşımında yazmayı engellemez."),
+            (FakeTransport(lambda _r: {"answers": "x"}), "Bozuk Biçim", "Geçersiz yanıt şemasında yerel akış sürer."),
+            (FakeTransport(lambda _r: {"answers": {"commitment": "tentative"}}),
+             "Eksik Değerlendirme", "Eksik değerlendirme alanı geldiğinde kayıt oluşturulur."),
+        )
+        for t, title, decision in cases:
+            res = self.decide(self.advisor(t), title=title, decision=decision)
             self.assertEqual(res["status"], "created")
 
         class Boom:

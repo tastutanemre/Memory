@@ -8,6 +8,7 @@ import json
 import os
 import posixpath
 import re
+import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -48,6 +49,7 @@ __all__ = [
     "read_note",
     "search_memory",
     "sync_index",
+    "usage_health_summary",
     "slugify",
 ]
 
@@ -628,10 +630,16 @@ def search_memory(vault_root, query: str, project: str | None = None, limit: int
     conn = store.connect(ctx.state_dir)
     try:
         store.sync_vault(conn, ctx.vault_root)
-        return search_vault(conn, query, project=project, limit=limit,
-                            include_superseded=include_superseded,
-                            include_archived=include_archived, kinds=klist,
-                            reranker=_gate_external(ctx, reranker))
+        results = search_vault(conn, query, project=project, limit=limit,
+                               include_superseded=include_superseded,
+                               include_archived=include_archived, kinds=klist,
+                               reranker=_gate_external(ctx, reranker))
+        if results:
+            try:
+                store.record_usage(conn, [r["doc_id"] for r in results], "search")
+            except sqlite3.Error:
+                pass
+        return results
     finally:
         conn.close()
 
@@ -928,46 +936,69 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
                 relevant.append({k: r[k] for k in ("doc_id", "title", "kind", "heading_path", "snippet", "score")})
                 if len(relevant) >= 4:
                     break
+
+        mandatory = ["# Hafıza bağlamı" + (f" — {scope['name']} ({slug})" if slug else " — genel")]
+        if core:
+            mandatory.append("## Core\n\n" + core)
+        if grules:
+            mandatory.append("## Genel kurallar\n\n" + grules)
+        if prules is not None:
+            mandatory.append(f"## Proje kuralları ({slug})\n\n" + (prules or "(kural yok)"))
+            sources.append(f"projects/{slug}/Kurallar.md")
+        text = "\n\n".join(mandatory)
+        if len(text) > budget_chars:
+            text += (
+                f"\n\n> Not: Zorunlu kurallar ({len(text)} karakter) {budget_chars} karakterlik bütçeyi aştı; "
+                "açık konular ve son oturum taban payla eklendi."
+            )
+        handoff: list[tuple[str, str]] = []
+        if threads is not None:
+            handoff.append((f"## Açık konular ({slug})", threads))
+            sources.append(f"projects/{slug}/Acik-Konular.md")
+        last_display = _strip_session_open_threads(last) if (last is not None and threads is not None) else last
+        if last_display is not None and last_display.strip():
+            handoff.append((f"## Son oturum ({slug})", last_display))
+            sources.append(f"projects/{slug}/Son-Oturum.md")
+        for idx, (heading, content) in enumerate(handoff):
+            remaining = budget_chars - len(text) - len(heading) - 4
+            handoff_left = len(handoff) - idx
+            share = max(MIN_HANDOFF_CHARS, remaining // handoff_left)
+            limit = max(MIN_HANDOFF_CHARS, min(remaining, share))
+            text += f"\n\n{heading}\n\n" + _trim_tail(content, limit, min_keep=MIN_HANDOFF_CHARS)
+
+        shown_relevant_ids: list[str] = []
+        if relevant:
+            rel = "\n\n".join(f"- **{r['title']}** (`{r['doc_id']}`)\n  {r['snippet']}" for r in relevant)
+            heading = "## İlgili notlar (görev ipucu)"
+            sources.extend(r["doc_id"] for r in relevant)
+            remaining = budget_chars - len(text) - len(heading) - 4
+            if remaining < 120:
+                text += f"\n\n{heading}\n\n(bütçe nedeniyle atlandı; memory_search ile ara)"
+            else:
+                shown_rel = _trim_tail(rel, remaining)
+                text += f"\n\n{heading}\n\n" + shown_rel
+                shown_relevant_ids = [r["doc_id"] for r in relevant if f"`{r['doc_id']}`" in shown_rel]
+
+        hit_ids: list[str] = []
+        if core:
+            hit_ids.append("Core.md")
+        if grules:
+            hit_ids.append("Kurallar.md")
+        if slug:
+            if prules is not None:
+                hit_ids.append(f"projects/{slug}/Kurallar.md")
+            if threads is not None:
+                hit_ids.append(f"projects/{slug}/Acik-Konular.md")
+            if last_display is not None and last_display.strip():
+                hit_ids.append(f"projects/{slug}/Son-Oturum.md")
+        hit_ids.extend(shown_relevant_ids)
+        if hit_ids:
+            try:
+                store.record_usage(conn, hit_ids, "bootstrap")
+            except sqlite3.Error:
+                pass
     finally:
         conn.close()
-
-    mandatory = ["# Hafıza bağlamı" + (f" — {scope['name']} ({slug})" if slug else " — genel")]
-    if core:
-        mandatory.append("## Core\n\n" + core)
-    if grules:
-        mandatory.append("## Genel kurallar\n\n" + grules)
-    if prules is not None:
-        mandatory.append(f"## Proje kuralları ({slug})\n\n" + (prules or "(kural yok)"))
-        sources.append(f"projects/{slug}/Kurallar.md")
-    text = "\n\n".join(mandatory)
-    if len(text) > budget_chars:
-        text += (
-            f"\n\n> Not: Zorunlu kurallar ({len(text)} karakter) {budget_chars} karakterlik bütçeyi aştı; "
-            "açık konular ve son oturum taban payla eklendi."
-        )
-    handoff: list[tuple[str, str]] = []
-    if threads is not None:
-        handoff.append((f"## Açık konular ({slug})", threads))
-        sources.append(f"projects/{slug}/Acik-Konular.md")
-    last_display = _strip_session_open_threads(last) if (last is not None and threads is not None) else last
-    if last_display is not None and last_display.strip():
-        handoff.append((f"## Son oturum ({slug})", last_display))
-        sources.append(f"projects/{slug}/Son-Oturum.md")
-    for idx, (heading, content) in enumerate(handoff):
-        remaining = budget_chars - len(text) - len(heading) - 4
-        handoff_left = len(handoff) - idx
-        share = max(MIN_HANDOFF_CHARS, remaining // handoff_left)
-        limit = max(MIN_HANDOFF_CHARS, min(remaining, share))
-        text += f"\n\n{heading}\n\n" + _trim_tail(content, limit, min_keep=MIN_HANDOFF_CHARS)
-    if relevant:
-        rel = "\n\n".join(f"- **{r['title']}** (`{r['doc_id']}`)\n  {r['snippet']}" for r in relevant)
-        heading = "## İlgili notlar (görev ipucu)"
-        sources.extend(r["doc_id"] for r in relevant)
-        remaining = budget_chars - len(text) - len(heading) - 4
-        if remaining < 120:
-            text += f"\n\n{heading}\n\n(bütçe nedeniyle atlandı; memory_search ile ara)"
-        else:
-            text += f"\n\n{heading}\n\n" + _trim_tail(rel, remaining)
     return {
         "status": "ok",
         "project": slug,
@@ -1943,6 +1974,49 @@ def _receipt_short_summary(body: str) -> str:
     return flat or "(özet yok)"
 
 
+def _collect_compact_groups(
+    vault_root: Path,
+    older_than_days: int,
+    project: str | None,
+    now: datetime,
+) -> dict[tuple[str, str | None], list[dict]]:
+    """compact_receipts ve doctor'un birebir ayni makbuz adaylarini bulmasi icin ortak salt-okuma tarayici."""
+    cutoff = now - timedelta(days=max(0, int(older_than_days)))
+    rdir = vault_root / "receipts"
+    if not rdir.is_dir():
+        return {}
+    groups: dict[tuple[str, str | None], list[dict]] = {}
+    for rel, full, st in store.iter_markdown(rdir):
+        doc_id = f"receipts/{rel}"
+        if doc_id.endswith("-ozet.md"):
+            continue
+        text = full.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        meta, body = parse_markdown(text)
+        if meta.get("compacted_summary"):
+            continue
+        if str(meta.get("trust") or "trusted") != "trusted":
+            continue
+        if str(meta.get("kind") or "receipt") != "receipt" or str(meta.get("status") or "active") != "active":
+            continue
+        p = meta.get("project")
+        proj_slug = p.strip() if isinstance(p, str) and p.strip() else None
+        if project is not None and proj_slug != project:
+            continue
+        dt = _parse_receipt_dt(meta, st.st_mtime)
+        if dt >= cutoff:
+            continue
+        parts = doc_id.split("/")
+        ym = parts[1] if len(parts) >= 3 and re.match(r"^\d{4}-\d{2}$", parts[1]) else dt.strftime("%Y-%m")
+        groups.setdefault((ym, proj_slug), []).append({
+            "doc_id": doc_id,
+            "meta": dict(meta),
+            "body": body,
+            "dt": dt,
+            "proj_slug": proj_slug,
+        })
+    return groups
+
+
 def compact_receipts(vault_root, older_than_days: int = 14, project: str | None = None,
                      dry_run: bool = False, state_dir=None) -> dict:
     days = int(older_than_days)
@@ -1952,44 +2026,12 @@ def compact_receipts(vault_root, older_than_days: int = 14, project: str | None 
     if project is not None and config.get_project(ctx.vault_root, project) is None:
         raise VaultError(f"Bilinmeyen proje: {project!r}")
     now = _now()
-    cutoff = now - timedelta(days=days)
     rdir = ctx.vault_root / "receipts"
     if not rdir.is_dir():
         return {"status": "ok", "dry_run": dry_run, "compacted": 0, "summaries": []}
 
-    groups: dict[tuple[str, str | None], list[dict]] = {}
     with _Session(ctx, "compact") as sess:
-        for rel, full, st in store.iter_markdown(rdir):
-            doc_id = f"receipts/{rel}"
-            if doc_id.endswith("-ozet.md"):
-                continue
-            text = full.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-            meta, body = parse_markdown(text)
-            if meta.get("compacted_summary"):
-                continue
-            trust = str(meta.get("trust") or "trusted")
-            if trust != "trusted":
-                continue
-            kind = str(meta.get("kind") or "receipt")
-            status = str(meta.get("status") or "active")
-            if kind != "receipt" or status != "active":
-                continue
-            p = meta.get("project")
-            proj_slug = p.strip() if isinstance(p, str) and p.strip() else None
-            if project is not None and proj_slug != project:
-                continue
-            dt = _parse_receipt_dt(meta, st.st_mtime)
-            if dt >= cutoff:
-                continue
-            parts = doc_id.split("/")
-            ym = parts[1] if len(parts) >= 3 and re.match(r"^\d{4}-\d{2}$", parts[1]) else dt.strftime("%Y-%m")
-            groups.setdefault((ym, proj_slug), []).append({
-                "doc_id": doc_id,
-                "meta": dict(meta),
-                "body": body,
-                "dt": dt,
-                "proj_slug": proj_slug,
-            })
+        groups = _collect_compact_groups(ctx.vault_root, days, project, now)
 
         compacted = 0
         summary_ids: set[str] = set()
@@ -2075,3 +2117,122 @@ def compact_receipts(vault_root, older_than_days: int = 14, project: str | None 
             if not dry_run and compacted > 0:
                 sess.sync()
     return {"status": "ok", "dry_run": dry_run, "compacted": compacted, "summaries": sorted(summary_ids)}
+
+
+# ---------------------------------------------------------------- kullanim ve saglik ozeti
+
+
+def _parse_updated_dt(meta: dict, st_mtime: float) -> datetime:
+    for k in ("updated_at", "created_at"):
+        raw = meta.get(k)
+        if raw:
+            try:
+                dt = datetime.fromisoformat(str(raw))
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone().replace(tzinfo=None)
+                return dt
+            except ValueError:
+                pass
+    return datetime.fromtimestamp(st_mtime)
+
+
+def usage_health_summary(
+    vault_root,
+    state_dir=None,
+    stale_thread_days: int = 14,
+    unused_days: int = 30,
+    compact_days: int = 14,
+    now: datetime | None = None,
+) -> dict:
+    """Kasa sagligi ve kullanim sayaci ozeti (salt okuma; doctor tarafindan kullanilir).
+
+    Dusuk okunma tek basina silme gerekcesi degildir; yalnizca yuk gorunurlugu saglar.
+    """
+    ctx = _ctx(vault_root, state_dir)
+    ref_now = now or _now()
+    stale_cutoff = ref_now - timedelta(days=max(0, int(stale_thread_days)))
+    unused_cutoff_iso = (ref_now - timedelta(days=max(0, int(unused_days)))).isoformat(timespec="seconds")
+
+    # 1) Bayat acik konular (Acik-Konular.md icinde acik madde olup stale_thread_days'dir guncellenmeyen projeler)
+    total_open_threads = 0
+    stale_projects: list[dict] = []
+    for proj in config.load_projects(ctx.vault_root):
+        slug = proj["slug"]
+        tpath = ctx.vault_root / "projects" / slug / "Acik-Konular.md"
+        if not tpath.is_file():
+            continue
+        try:
+            st = tpath.stat()
+            raw = tpath.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+        except OSError:
+            continue
+        tmeta, tbody = parse_markdown(raw)
+        _, _, items = _split_threads_body(tbody, proj.get("name") or slug)
+        open_count = len(items)
+        total_open_threads += open_count
+        if open_count <= 0:
+            continue
+        dt = _parse_updated_dt(tmeta, st.st_mtime)
+        if dt <= stale_cutoff:
+            age_days = max(0, int((ref_now - dt).total_seconds() // 86400))
+            stale_projects.append({"project": slug, "open_count": open_count, "age_days": age_days})
+    stale_projects.sort(key=lambda x: (-x["age_days"], x["project"]))
+
+    # 2) Makbuz yuku (compact_receipts ile birebir ayni gruplama/tarih kurallari)
+    compact_groups = _collect_compact_groups(ctx.vault_root, compact_days, None, ref_now)
+    compactable_receipts = 0
+    for (ym, proj_slug), items in compact_groups.items():
+        summary_id = f"receipts/{ym}/{'_vault' if proj_slug is None else proj_slug}-ozet.md"
+        if len(items) >= 2 or (ctx.vault_root / summary_id).is_file():
+            compactable_receipts += len(items)
+
+    # 3) Son N gunde hic donmemis notlar (state_dir/index.sqlite3)
+    conn = store.connect(ctx.state_dir)
+    try:
+        active_receipts = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE kind='receipt' AND status='active' "
+            "AND doc_id NOT LIKE 'receipts/%-ozet.md'"
+        ).fetchone()[0]
+        archived_receipts = conn.execute(
+            "SELECT COUNT(*) FROM documents WHERE kind='receipt' AND status='archived'"
+        ).fetchone()[0]
+
+        tracked_usage_rows = conn.execute("SELECT COUNT(*) FROM doc_usage").fetchone()[0]
+        rows = conn.execute(
+            "SELECT d.doc_id, d.kind, u.last_hit_at "
+            "FROM documents d LEFT JOIN doc_usage u ON u.doc_id = d.doc_id "
+            "WHERE d.status = 'active' AND d.kind != 'receipt' "
+            "AND d.doc_id NOT LIKE 'archive/%' "
+            "AND d.doc_id NOT IN (SELECT older_doc_id FROM supersedes)"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    total_active_notes = len(rows)
+    hit_within_window = 0
+    unhit_within_window = 0
+    unhit_decisions = 0
+    for r in rows:
+        lh = r["last_hit_at"] or ""
+        if lh and lh >= unused_cutoff_iso:
+            hit_within_window += 1
+        else:
+            unhit_within_window += 1
+            if r["kind"] == "decision":
+                unhit_decisions += 1
+
+    return {
+        "stale_thread_days": int(stale_thread_days),
+        "total_open_threads": total_open_threads,
+        "stale_projects": stale_projects,
+        "compact_days": int(compact_days),
+        "active_receipts": active_receipts,
+        "archived_receipts": archived_receipts,
+        "compactable_receipts": compactable_receipts,
+        "unused_days": int(unused_days),
+        "tracked_usage_rows": tracked_usage_rows,
+        "total_active_notes": total_active_notes,
+        "hit_within_window": hit_within_window,
+        "unhit_within_window": unhit_within_window,
+        "unhit_decisions": unhit_decisions,
+    }
