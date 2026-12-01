@@ -233,13 +233,21 @@ class SessionWritesAndUndoTests(IsolatedCase):
         self.assertTrue(m_note["modified_after"])
         self.assertIn(f"claude-{sid_evening}", m_note["later_writers"])
 
-        # Finishing both long-ID sessions produces TWO distinct receipts (second does NOT overwrite first),
-        # while repeating the exact same long ID updates the same receipt.
+        # Finishing both long-ID sessions produces TWO distinct receipts AND TWO distinct Son-Oturum cards,
+        # and session_tag matches writelog session 1:1 so copying session_tag into session_writes finds them.
         fin_m1 = vault.finish_session(v, "long-a", "Sabah kapanışı", session_id=sid_morning, harness="claude", state_dir=s)
         fin_e = vault.finish_session(v, "long-a", "Akşam kapanışı", session_id=sid_evening, harness="claude", state_dir=s)
         self.assertNotEqual(fin_m1["receipt"], fin_e["receipt"])
+        self.assertEqual(fin_m1["session_tag"], f"claude-{sid_morning}")
+        self.assertEqual(fin_e["session_tag"], f"claude-{sid_evening}")
         self.assertIn("Sabah kapanışı", (v / fin_m1["receipt"]).read_text(encoding="utf-8"))
         self.assertIn("Akşam kapanışı", (v / fin_e["receipt"]).read_text(encoding="utf-8"))
+        son_txt = (v / "projects" / "long-a" / "Son-Oturum.md").read_text(encoding="utf-8")
+        self.assertIn("Sabah kapanışı", son_txt)
+        self.assertIn("Akşam kapanışı", son_txt)
+        # Querying session_writes with finish's exact session_tag finds the receipt + Son-Oturum
+        w_by_tag = vault.session_writes(v, session_id=fin_m1["session_tag"], project="long-a", state_dir=s)
+        self.assertIn(fin_m1["receipt"], {n["doc_id"] for n in w_by_tag["notes"]})
         fin_m2 = vault.finish_session(v, "long-a", "Sabah kapanışı güncel", session_id=sid_morning, harness="claude", state_dir=s)
         self.assertEqual(fin_m2["receipt"], fin_m1["receipt"])
 

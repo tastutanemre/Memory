@@ -2376,23 +2376,15 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
         # Makbuz ve oturum kartinda listelenen acik konular: tam liste (open_threads) ya da eklenenler.
         listed_c = threads_c if open_threads is not None else add_c
         if session_id and str(session_id).strip():
-            sid_full = slugify(session_id, len(str(session_id)) + 16)
-            while sid_full.startswith(f"{harness}-"):
-                sid_full = sid_full[len(harness) + 1 :]
-            if not sid_full or sid_full == harness:
-                tag = harness
-                key_sid = harness
-            else:
-                norm_sid = sid_full[:24].rstrip("-")
-                tag = f"{harness}-{norm_sid}"
-                key_sid = sid_full
+            tag = _normalize_session_tag(session_id, harness) or harness
+            key_sid = tag[len(harness) + 1 :] if tag.startswith(f"{harness}-") else tag
             key = f"{slug}|{harness}|{key_sid}"
         else:
             key = f"{slug}|{harness}|{summary_c}"
             tag = None
         event_hash = sha256_bytes(key.encode("utf-8"))
         tag = tag or f"{harness}-{event_hash[:8]}"
-        sess.session_tag = _normalize_session_tag(session_id, harness) or tag
+        sess.session_tag = tag
 
         # Tum yazmalardan ONCE acik konu guncellemesini ve close_threads secicilerini dogrula.
         thread_plan = None
