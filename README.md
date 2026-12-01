@@ -323,8 +323,9 @@ Arama beklenen notu kaçırdığında `(query, expected)` çiftini kasada `proje
 - **Davranış:** `expected` proje kapsamı dışındaysa veya yoksa reddedilir; `query`/`note` DLP kalkanından geçer; mükerrer çiftler tekrar yazılmaz. CLI karşılıkları: `mem miss` ve `mem eval [--project ...] [--holdout <json>]`.
 
 ### `memory_read`
-Belirtilen notun tam içeriğini, ayrıştırılmış frontmatter bilgisini ve güncel `sha256` özetini döndürür.
-- **Parametreler:** `path` *(zorunlu, kasa içi göreli yol)*, `cwd`, `project`.
+Belirtilen notun tam içeriğini (veya isteğe bağlı `heading` / `start_line`–`end_line` ile yalnızca ilgili bölüm/satır aralığını), ayrıştırılmış frontmatter bilgisini ve güncel tam dosya `sha256` özetini döndürür.
+- **Parametreler:** `path` *(zorunlu, kasa içi göreli yol)*, `heading` *(isteğe bağlı — `memory_search` sonucundaki `heading_path`, alt başlıklar dahil)*, `start_line` / `end_line` *(isteğe bağlı, 1-tabanlı)*, `cwd`, `project`.
+- **Davranış:** Kısmi okumada tam `content`/`body` dönmez, yalnız `section`, satır aralığı ve tam dosyanın `sha256`'sı döner (`memory_search` de `sha256` döndürdüğü için arada değişiklik olup olmadığı kıyaslanabilir). Proje kapsamında `archive/YYYY-MM.md` dosyası yalnızca `heading` ile ve yalnızca o projeye ait işaretli bölümler için okunabilir; tam okuma, satır aralığı ve başka projenin bölümleri reddedilir.
 
 ### `memory_decide`
 Mimari veya ürün kararını `projects/<slug>/kararlar/YYYY-MM-DD-<baslik>.md` (veya `shared=true` ise `knowledge/kararlar/`) altına ADR olarak yazar ve proje merkez dosyasındaki `[[WikiLink]]` indeksini günceller.

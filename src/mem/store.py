@@ -362,6 +362,90 @@ def doc_passages(doc_id: str, body: str, title: str, project: str | None) -> lis
     return [(h, t, project) for h, t in split_passages(body, title)]
 
 
+def _body_start_line(full_text: str) -> tuple[int, str]:
+    """Tam dosya metninden (govdenin 1-tabanli baslangic satiri, govde metni) dondurur."""
+    norm = full_text.replace("\r\n", "\n")
+    lines = norm.split("\n")
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                return i + 2, "\n".join(lines[i + 1 :])
+    return 1, norm
+
+
+def _extract_heading_sections(lines: list[str], base_line: int, title: str, project: str | None) -> list[dict]:
+    """Baslik agacina gore bolumleri (alt basliklar dahil) 1-tabanli satir araligiyla cikarir."""
+    headings: list[tuple[int, str, int]] = []  # (level, heading_path, idx)
+    stack: list[tuple[int, str]] = []
+    in_fence = False
+    for idx, ln in enumerate(lines):
+        if _FENCE_RE.match(ln):
+            in_fence = not in_fence
+            continue
+        m = None if in_fence else _HEADING_RE.match(ln)
+        if m:
+            level = len(m.group(1))
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, m.group(2).strip()))
+            headings.append((level, " > ".join(h for _, h in stack), idx))
+
+    out: list[dict] = []
+    n = len(lines)
+    first_h = headings[0][2] if headings else n
+    preamble = "\n".join(lines[:first_h]).strip()
+    if preamble and title:
+        out.append({
+            "heading": title,
+            "start_line": base_line,
+            "end_line": base_line + max(0, first_h - 1),
+            "text": preamble,
+            "project": project,
+        })
+    for pos, (level, hpath, start_idx) in enumerate(headings):
+        end_idx = n - 1
+        for next_level, _nh, next_idx in headings[pos + 1 :]:
+            if next_level <= level:
+                end_idx = next_idx - 1
+                break
+        while end_idx > start_idx and not lines[end_idx].strip():
+            end_idx -= 1
+        out.append({
+            "heading": hpath,
+            "start_line": base_line + start_idx,
+            "end_line": base_line + end_idx,
+            "text": "\n".join(lines[start_idx : end_idx + 1]).strip(),
+            "project": project,
+        })
+    return out
+
+
+def extract_sections(full_text: str, is_archive: bool = False, title: str = "") -> list[dict]:
+    """Belgeyi (veya arsiv dosyasini) bolumlerine ayirir; arsivde proje isaretlerine uyar."""
+    base_line, body = _body_start_line(full_text)
+    lines = body.split("\n")
+    if not is_archive:
+        return _extract_heading_sections(lines, base_line, title, None)
+
+    segments: list[tuple[str | None, int, list[str]]] = [(None, base_line, [])]
+    in_fence = False
+    for idx, ln in enumerate(lines):
+        if _FENCE_RE.match(ln):
+            in_fence = not in_fence
+        m = None if in_fence else _ARCHIVE_MARK_RE.match(ln)
+        if m:
+            segments.append((_marker_project(m.group(1), m.group(2)), base_line + idx + 1, []))
+            continue
+        segments[-1][2].append(ln)
+
+    out: list[dict] = []
+    for proj, seg_base, seg_lines in segments:
+        if not "\n".join(seg_lines).strip():
+            continue
+        out.extend(_extract_heading_sections(seg_lines, seg_base, title, proj))
+    return out
+
+
 # ---------------------------------------------------------------- baglantilar
 
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
