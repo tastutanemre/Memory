@@ -388,6 +388,44 @@ def resolve_project(vault_root, cwd) -> dict | None:
 DEFAULT_BOOTSTRAP_BUDGET = 12000
 MIN_BOOTSTRAP_BUDGET = 500
 MAX_BOOTSTRAP_BUDGET = 50000
+BOOTSTRAP_MODES = ("full", "map")
+DEFAULT_BOOTSTRAP_MODE = "full"
+
+
+def validate_bootstrap_mode(value) -> str:
+    if not isinstance(value, str):
+        raise ValueError("bootstrap_mode 'full' veya 'map' olmalı.")
+    norm = value.strip().lower()
+    if norm not in BOOTSTRAP_MODES:
+        raise ValueError(f"Geçersiz bootstrap_mode: {value!r} (izin verilenler: {', '.join(BOOTSTRAP_MODES)}).")
+    return norm
+
+
+def resolve_bootstrap_mode(
+    vault_root, project: str | None = None, override: str | None = None, strict: bool = False
+) -> str:
+    """Oncelik sirasi: cagri override -> proje bootstrap_mode -> kasa bootstrap_mode -> 'full'."""
+    if override is not None:
+        return validate_bootstrap_mode(override)
+    if project:
+        proj = get_project(vault_root, project)
+        if proj and proj.get("bootstrap_mode") is not None:
+            try:
+                return validate_bootstrap_mode(proj["bootstrap_mode"])
+            except ValueError:
+                if strict:
+                    raise
+    try:
+        meta = read_vault_meta(vault_root)
+    except ValueError:
+        meta = {}
+    if meta.get("bootstrap_mode") is not None:
+        try:
+            return validate_bootstrap_mode(meta["bootstrap_mode"])
+        except ValueError:
+            if strict:
+                raise
+    return DEFAULT_BOOTSTRAP_MODE
 
 
 def validate_budget_chars(value) -> int:

@@ -41,6 +41,10 @@ TOOLS = [
                              "budget_chars": {
                                  "type": "integer", "minimum": 500, "maximum": 50000,
                                  "description": "Hedef karakter bütçesi (varsayılan 12000; kasa/proje ayarıyla değişebilir). Zorunlu kurallar kesilmez ve açık konular + son oturum için 1200'er karakterlik taban pay korunduğundan toplam çıktı bu sınırı ~2400+ karakter aşabilir.",
+                             },
+                             "mode": {
+                                 "type": "string", "enum": ["full", "map"],
+                                 "description": "Bağlam biçimi (varsayılan: proje/kasa ayarı yoksa 'full'). 'map' modu zorunlu kuralları koruyup son devir + otomatik 'ne zaman aç -> hangi bölüm' bilgi haritası üretir.",
                              }}, ["cwd"]),
     },
     {
@@ -245,7 +249,7 @@ class McpServer:
         vr = self.vault_root
         for key in ("context", "alternatives", "rationale", "reason", "task_hint", "session_id", "harness",
                     "threads_mode", "scope", "query", "path", "expected_sha256", "title", "decision",
-                    "rule", "summary", "expected", "note", "heading"):
+                    "rule", "summary", "expected", "note", "heading", "mode"):
             if a.get(key) is not None and not isinstance(a[key], str):
                 raise ValueError(f"{key} string olmalı")
         for key in ("sources", "tags", "open_threads", "add_threads", "close_threads", "refs"):
@@ -276,7 +280,8 @@ class McpServer:
             res = vault.bootstrap_context(vr, sd, project=scope["project"], task_hint=a.get("task_hint"),
                                           budget_chars=raw_budget,
                                           reranker=self.reranker,
-                                          harness=effective_harness, tags=a.get("tags"))
+                                          harness=effective_harness, tags=a.get("tags"),
+                                          mode=a.get("mode"))
             return _text(res["text"])
         shared = name == "memory_decide" and (a.get("shared") is True or a.get("project") == "shared")
         scope = self._scope({**a, "project": None if shared else a.get("project")})

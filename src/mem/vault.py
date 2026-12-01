@@ -454,7 +454,7 @@ def _normalize_tags(tags: list[str] | None) -> list[str]:
 
 def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
                      description: str = "", state_dir=None, tags: list[str] | None = None,
-                     budget_chars: int | None = None) -> dict:
+                     budget_chars: int | None = None, bootstrap_mode: str | None = None) -> dict:
     if not SLUG_RE.match(slug or ""):
         raise VaultError("Proje slug'i yalnız küçük harf, rakam ve tire içerebilir (örn. order-service).")
     if isinstance(repo_roots, (str, Path)):
@@ -464,6 +464,7 @@ def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
         raise VaultError("En az bir repo kökü gerekli.")
     norm_tags = _normalize_tags(tags) if tags is not None else None
     valid_budget = config.validate_budget_chars(budget_chars) if budget_chars is not None else None
+    valid_mode = config.validate_bootstrap_mode(bootstrap_mode) if bootstrap_mode is not None else None
     ctx = _ctx(vault_root, state_dir)
     now = _now()
     with _Session(ctx) as sess:
@@ -478,6 +479,8 @@ def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
                     entry["tags"] = norm_tags
                 if valid_budget is not None:
                     entry["bootstrap_budget_chars"] = valid_budget
+                if valid_mode is not None:
+                    entry["bootstrap_mode"] = valid_mode
                 projects.append(entry)
                 action = "created"
             else:
@@ -493,6 +496,8 @@ def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
                     entry["tags"] = norm_tags
                 if valid_budget is not None:
                     entry["bootstrap_budget_chars"] = valid_budget
+                if valid_mode is not None:
+                    entry["bootstrap_mode"] = valid_mode
                 action = "updated"
             sess.snapshot("projects.json")
             config.save_projects(ctx.vault_root, projects)
@@ -513,6 +518,8 @@ def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
     out = {"status": action, "slug": slug, "name": pname, "roots": entry["roots"], "tags": entry.get("tags", [])}
     if "bootstrap_budget_chars" in entry:
         out["bootstrap_budget_chars"] = entry["bootstrap_budget_chars"]
+    if "bootstrap_mode" in entry:
+        out["bootstrap_mode"] = entry["bootstrap_mode"]
     return out
 
 
@@ -1065,15 +1072,196 @@ def _trim_tail(text: str, limit: int, min_keep: int | None = None) -> str:
     return trimmed + "\n…(kısaltıldı; tamamı için memory_read kullan)"
 
 
+_KIND_LABELS = {
+    "decision": "karar",
+    "rule": "kural",
+    "knowledge": "bilgi",
+    "note": "not",
+    "overview": "genel bakış",
+}
+MAP_HINT_LIMIT = 8
+MAP_TOPIC_LIMIT = 12
+
+
+def _one_line_cue(text: str, max_len: int = 110) -> str:
+    """Kisa tek satirlik 'ne zaman ac' ozeti uretir."""
+    lines: list[str] = []
+    for raw in (text or "").replace("\r\n", "\n").split("\n"):
+        s = raw.strip()
+        if not s or s.startswith("#") or s.startswith("Proje: [[") or s.startswith("<!--"):
+            continue
+        lines.append(s)
+        if len(" ".join(lines)) >= max_len + 20:
+            break
+    flat = " ".join(" ".join(lines).split()).strip("… ").strip()
+    if len(flat) <= max_len:
+        return flat
+    cut = flat[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return (cut or flat[:max_len].rstrip()) + "…"
+
+
+def _compact_threads_for_map(threads_body: str, slug: str) -> str:
+    """Harita modunda tum acik konu basliklarini korur; uzun serbest metni isaretciye indirger."""
+    _h1, free_text, items = _split_threads_body(threads_body, f"# {slug} — Açık Konular")
+    parts: list[str] = []
+    if items:
+        parts.append("\n".join(f"- [ ] {it.text} <!-- t:{it.id} h:{it.owner} -->" for it in items))
+    ft = free_text.strip()
+    if ft:
+        if len(ft) <= 220:
+            parts.append(ft)
+        else:
+            sub_heads = [ln.lstrip("# ").strip() for ln in ft.split("\n") if ln.lstrip().startswith("##")]
+            if sub_heads:
+                parts.append(
+                    f"Serbest not başlıkları: {', '.join(sub_heads[:6])}"
+                    f" (`memory_read(\"projects/{slug}/Acik-Konular.md\")` ile aç)"
+                )
+            else:
+                parts.append(
+                    f"{_one_line_cue(ft, 160)} (`memory_read(\"projects/{slug}/Acik-Konular.md\")` ile aç)"
+                )
+    return "\n\n".join(parts) if parts else "(açık konu yok)"
+
+
+def _compact_session_for_map(last_display: str, slug: str) -> str:
+    """Harita modunda en son oturum kartini tam tutar, onceki kartlari tek satirlik dizine indirir."""
+    _header, cards = _split_cards(last_display)
+    if not cards:
+        return last_display.strip()
+    out = [cards[0].strip()]
+    if len(cards) > 1:
+        older_heads = [c.split("\n", 1)[0].lstrip("# ").strip() for c in cards[1:]]
+        out.append(
+            f"Önceki oturumlar (`memory_read(\"projects/{slug}/Son-Oturum.md\", heading=...)` ile aç): "
+            + "; ".join(older_heads)
+        )
+    return "\n\n".join(out)
+
+
+def _build_map_entries(
+    conn,
+    slug: str | None,
+    task_hint: str | None,
+    skip: set[str],
+    ctx: _Ctx,
+    reranker,
+    syn_groups,
+) -> list[dict]:
+    """Harita modu icin otomatik 'ne zaman ac -> hangi bolum' satirlarini uretir."""
+    entries: list[dict] = []
+    if task_hint and task_hint.strip():
+        seen: set[tuple[str, str]] = set()
+        for r in search_vault(
+            conn, task_hint, project=slug, limit=14,
+            kinds=["decision", "rule", "knowledge", "note", "overview"],
+            reranker=_gate_external(ctx, reranker),
+            synonym_groups=syn_groups,
+        ):
+            doc_id = r["doc_id"]
+            if doc_id in skip:
+                continue
+            hp = (r.get("heading_path") or "").strip()
+            key = (doc_id, hp)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append({
+                "doc_id": doc_id,
+                "title": r["title"],
+                "kind": r["kind"],
+                "heading_path": hp,
+                "cue": _one_line_cue(r.get("snippet") or r["title"]),
+                "score": r.get("score"),
+                "shared": bool(slug and doc_id.startswith("knowledge/")),
+            })
+            if len(entries) >= MAP_HINT_LIMIT:
+                break
+        return entries
+
+    # task_hint yoksa: aktif, guvenilir, superseded olmayan notlardan konu dizini
+    if slug:
+        rows = conn.execute(
+            "SELECT doc_id, title, kind, project FROM documents "
+            "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
+            "AND (project = ? OR (project IS NULL AND doc_id LIKE 'knowledge/%')) "
+            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
+            "ORDER BY CASE WHEN project = ? THEN 0 ELSE 1 END, "
+            "CASE kind WHEN 'overview' THEN 0 WHEN 'decision' THEN 1 WHEN 'knowledge' THEN 2 ELSE 3 END, "
+            "COALESCE(updated_at, created_at, '') DESC, doc_id ASC",
+            (slug, slug),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT doc_id, title, kind, project FROM documents "
+            "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
+            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
+            "ORDER BY CASE kind WHEN 'overview' THEN 0 WHEN 'decision' THEN 1 WHEN 'knowledge' THEN 2 ELSE 3 END, "
+            "COALESCE(updated_at, created_at, '') DESC, doc_id ASC"
+        ).fetchall()
+    for row in rows:
+        doc_id = row["doc_id"]
+        if doc_id in skip:
+            continue
+        p = conn.execute(
+            "SELECT heading_path, body FROM passages WHERE doc_id = ? ORDER BY ord ASC LIMIT 1",
+            (doc_id,),
+        ).fetchone()
+        cue = _one_line_cue(p["body"] if p else row["title"]) or row["title"]
+        entries.append({
+            "doc_id": doc_id,
+            "title": row["title"],
+            "kind": row["kind"],
+            "heading_path": "",
+            "cue": cue,
+            "score": None,
+            "shared": bool(slug and row["project"] is None),
+        })
+        if len(entries) >= MAP_TOPIC_LIMIT:
+            break
+    return entries
+
+
+def _format_map_section(entries: list[dict], has_task_hint: bool) -> str:
+    lines: list[str] = []
+    for e in entries:
+        label = _KIND_LABELS.get(e["kind"], e["kind"])
+        if e.get("shared"):
+            label += ", ortak"
+        doc_id = e["doc_id"]
+        hp = (e.get("heading_path") or "").strip()
+        target = (
+            f'`memory_read("{doc_id}", heading="{hp}")`'
+            if hp
+            else f'`memory_read("{doc_id}")`'
+        )
+        cue = e.get("cue") or e["title"]
+        lines.append(f"- **{e['title']}** ({label}) — {cue} → {target}")
+    if not lines:
+        return "(bu kapsamda haritalanacak ek not yok; gerekirse memory_search kullan)"
+    hint_note = (
+        "Harita satırları görev ipucuna göre seçilmiş işaretçilerdir"
+        if has_task_hint
+        else "Harita satırları kapsam konu dizinidir"
+    )
+    lines.append(
+        f"\n> Not: {hint_note}; ayrıntı gerektiğinde ilgili bölümü `memory_read` ile, "
+        "diğer konular için `memory_search` ile aç."
+    )
+    return "\n".join(lines)
+
+
 def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None = None,
                       task_hint: str | None = None, budget_chars: int | None = None, reranker=None,
-                      harness: str | None = None, tags: list[str] | None = None) -> dict:
+                      harness: str | None = None, tags: list[str] | None = None,
+                      mode: str | None = None) -> dict:
     root = Path(os.path.abspath(str(vault_root)))
     scope = resolve_scope(root, cwd=cwd, project=project)
     if scope["status"] != "ok":
         return scope
     slug = scope["project"]
     budget_chars = config.resolve_bootstrap_budget(root, project=slug, override=budget_chars)
+    mode = config.resolve_bootstrap_mode(root, project=slug, override=mode)
     ctx = _ctx(root, state_dir)
     conn = store.connect(ctx.state_dir)
     try:
@@ -1090,12 +1278,27 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
         threads = _read_if_exists(root, f"projects/{slug}/Acik-Konular.md") if slug else None
         last = _read_if_exists(root, f"projects/{slug}/Son-Oturum.md") if slug else None
         sources = ["Core.md", "Kurallar.md"]
+        skip = {"Core.md", "Kurallar.md"}
+        if slug:
+            skip |= {f"projects/{slug}/{n}" for n in ("Kurallar.md", "Acik-Konular.md", "Son-Oturum.md")}
+        syn_groups = config.load_synonyms(ctx.vault_root)
         relevant: list[dict] = []
-        if task_hint and task_hint.strip():
-            skip = {"Core.md", "Kurallar.md"}
-            if slug:
-                skip |= {f"projects/{slug}/{n}" for n in ("Kurallar.md", "Acik-Konular.md", "Son-Oturum.md")}
-            syn_groups = config.load_synonyms(ctx.vault_root)
+        map_entries: list[dict] = []
+        if mode == "map":
+            map_entries = _build_map_entries(conn, slug, task_hint, skip, ctx, reranker, syn_groups)
+            if task_hint and task_hint.strip():
+                relevant = [
+                    {
+                        "doc_id": e["doc_id"],
+                        "title": e["title"],
+                        "kind": e["kind"],
+                        "heading_path": e["heading_path"],
+                        "snippet": e["cue"],
+                        "score": e["score"],
+                    }
+                    for e in map_entries
+                ]
+        elif task_hint and task_hint.strip():
             for r in search_vault(conn, task_hint, project=slug, limit=10,
                                   kinds=["decision", "rule", "knowledge", "note", "overview"],
                                   reranker=_gate_external(ctx, reranker),
@@ -1122,11 +1325,13 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
             )
         handoff: list[tuple[str, str]] = []
         if threads is not None:
-            handoff.append((f"## Açık konular ({slug})", threads))
+            threads_out = _compact_threads_for_map(threads, slug) if mode == "map" else threads
+            handoff.append((f"## Açık konular ({slug})", threads_out))
             sources.append(f"projects/{slug}/Acik-Konular.md")
         last_display = _strip_session_open_threads(last) if (last is not None and threads is not None) else last
         if last_display is not None and last_display.strip():
-            handoff.append((f"## Son oturum ({slug})", last_display))
+            last_out = _compact_session_for_map(last_display, slug) if mode == "map" else last_display
+            handoff.append((f"## Son oturum ({slug})", last_out))
             sources.append(f"projects/{slug}/Son-Oturum.md")
         for idx, (heading, content) in enumerate(handoff):
             remaining = budget_chars - len(text) - len(heading) - 4
@@ -1136,7 +1341,25 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
             text += f"\n\n{heading}\n\n" + _trim_tail(content, limit, min_keep=MIN_HANDOFF_CHARS)
 
         shown_relevant_ids: list[str] = []
-        if relevant:
+        if mode == "map":
+            has_hint = bool(task_hint and task_hint.strip())
+            heading = (
+                "## Bilgi haritası (görev ipucu — ne zaman aç → hangi bölüm)"
+                if has_hint
+                else "## Bilgi haritası (konu dizini — ne zaman aç → hangi bölüm)"
+            )
+            sources.extend(e["doc_id"] for e in map_entries if e["doc_id"] not in sources)
+            remaining = budget_chars - len(text) - len(heading) - 4
+            if remaining < 120:
+                text += f"\n\n{heading}\n\n(bütçe nedeniyle harita atlandı; memory_search ile ara)"
+            else:
+                map_body = _format_map_section(map_entries, has_hint)
+                shown_map = _trim_tail(map_body, remaining)
+                text += f"\n\n{heading}\n\n" + shown_map
+                shown_relevant_ids = [
+                    e["doc_id"] for e in map_entries if f'"{e["doc_id"]}"' in shown_map
+                ]
+        elif relevant:
             rel = "\n\n".join(f"- **{r['title']}** (`{r['doc_id']}`)\n  {r['snippet']}" for r in relevant)
             heading = "## İlgili notlar (görev ipucu)"
             sources.extend(r["doc_id"] for r in relevant)
@@ -1168,10 +1391,11 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
                 pass
     finally:
         conn.close()
-    return {
+    out = {
         "status": "ok",
         "project": slug,
         "project_name": scope["name"],
+        "mode": mode,
         "core": core,
         "global_rules": grules,
         "project_rules": prules,
@@ -1182,6 +1406,9 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
         "budget_chars": budget_chars,
         "text": text,
     }
+    if mode == "map":
+        out["map_items"] = map_entries
+    return out
 
 
 # ---------------------------------------------------------------- karar (ADR)
