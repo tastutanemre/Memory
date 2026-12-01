@@ -2348,12 +2348,12 @@ def record_search_miss(
             "note": n_clean,
             "actor": actor,
         }
-        prev_raw = ""
-        if target_path.is_file():
-            prev_raw = target_path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
-        if prev_raw and not prev_raw.endswith("\n"):
-            prev_raw += "\n"
-        atomic_write_text(target_path, prev_raw + json.dumps(record, ensure_ascii=False) + "\n")
+        prev_bytes = target_path.read_bytes() if target_path.is_file() else b""
+        sep = b"\n" if prev_bytes and not prev_bytes.endswith(b"\n") else b""
+        atomic_write_bytes(
+            target_path,
+            prev_bytes + sep + (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"),
+        )
         return {
             "status": "recorded",
             "path": rel,
@@ -2451,8 +2451,9 @@ def eval_search_misses(
                     full = Path(_fs_path(resolve_in_vault(ctx.vault_root, expected)))
                     if full.is_file():
                         em, eb = parse_markdown(full.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n"))
+                        _assert_access(expected, em, proj)
                         candidates = missing_query_terms(query, str(em.get("title") or "") + "\n" + eb)
-                except (OSError, PathTraversalError):
+                except (OSError, PathTraversalError, VaultError):
                     pass
             row = {
                 "project": proj,
