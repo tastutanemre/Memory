@@ -234,6 +234,16 @@ class ReadSectionAndLinesTests(IsolatedCase):
         self.assertEqual(y_res["section"], "    indented_code_line()")
         self.assertNotIn("ikinci satir", y_res["section"])
 
+        # 6) Yalniz tek H1 iceren notta (frontmatter title != H1) yedek title heading_path ile acilabilmeli
+        h1_only = "projects/alpha/BosDevir.md"
+        (self.root / h1_only).write_text(
+            "---\ntitle: Alpha son oturum\nproject: alpha\n---\n# Alpha — Son Oturum\n",
+            encoding="utf-8",
+        )
+        h1_res = vault.read_note(self.root, h1_only, project="alpha", heading="Alpha son oturum")
+        self.assertEqual(h1_res["section"], "# Alpha — Son Oturum")
+        self.assertEqual(h1_res["start_line"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -790,6 +790,14 @@ def read_note(
     if has_heading:
         all_secs = store.extract_sections(text, is_archive=is_archive, title=title)
         matched = _match_sections(all_secs, str(heading))
+        if (
+            not matched
+            and not is_archive
+            and len(all_secs) == 1
+            and title
+            and fold_tr(" ".join(str(heading).split())) == fold_tr(" ".join(title.split()))
+        ):
+            matched = all_secs
         if not matched:
             avail = list(dict.fromkeys(s["heading"] for s in all_secs))
             hint = (", mevcut başlıklar: " + ", ".join(avail[:12])) if avail else ""
