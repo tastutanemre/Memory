@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Protocol, runtime_checkable
 
@@ -57,9 +58,27 @@ def _excerpt(body: str, query: str, width: int = 320,
     return ("…" if start > 0 else "") + snippet + ("…" if start + width < len(flat) else "")
 
 
+def _doc_has_all_tags(frontmatter_json: str | None, wanted: set[str]) -> bool:
+    if not wanted:
+        return True
+    if not frontmatter_json:
+        return False
+    try:
+        fm = json.loads(frontmatter_json)
+    except ValueError:
+        return False
+    raw = fm.get("tags")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return False
+    doc_tags = {t.strip().lower() for t in raw if isinstance(t, str) and t.strip()}
+    return wanted.issubset(doc_tags)
+
+
 def search_vault(
     conn,
-    query: str,
+    query: str = "",
     project: str | None = None,
     limit: int = 8,
     include_superseded: bool = False,
@@ -68,49 +87,91 @@ def search_vault(
     kinds: list[str] | None = None,
     reranker: SemanticReranker | None = None,
     synonym_groups: list[list[str]] | None = None,
+    tags: list[str] | None = None,
 ) -> list[dict]:
-    expr = query_fts_expression(query, synonym_groups=synonym_groups)
-    if not expr:
-        return []
-    where = ["passages_fts MATCH ?"]
-    params: list = [expr]
+    wanted_tags = {t.strip().lower() for t in (tags or []) if isinstance(t, str) and t.strip()}
+    scope_where: list[str] = []
+    scope_params: list = []
     if not include_untrusted:
-        where.append("d.trust = 'trusted'")
+        scope_where.append("d.trust = 'trusted'")
     if not include_superseded:
-        where.append("d.status != 'superseded'")
-        where.append("d.doc_id NOT IN (SELECT older_doc_id FROM supersedes)")
+        scope_where.append("d.status != 'superseded'")
+        scope_where.append("d.doc_id NOT IN (SELECT older_doc_id FROM supersedes)")
     if not include_archived:
-        where.append("d.status != 'archived'")
-        where.append("d.doc_id NOT LIKE 'archive/%'")
+        scope_where.append("d.status != 'archived'")
+        scope_where.append("d.doc_id NOT LIKE 'archive/%'")
     if project:
         if include_archived:
             # Arsiv tum projelerin kartlarini tasir: proje kapsaminda yalniz o projenin isaretli
             # bolumlerinden (pasaj duzeyinde proje) sonuc gelir; projesiz/genel arsiv bolumleri gelmez.
-            where.append(
+            scope_where.append(
                 "((d.doc_id NOT LIKE 'archive/%' AND (d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))) "
                 "OR (d.doc_id LIKE 'archive/%' AND p.project = ?))"
             )
-            params.extend([project, project])
+            scope_params.extend([project, project])
         else:
-            where.append("(d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))")
-            params.append(project)
+            scope_where.append("(d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))")
+            scope_params.append(project)
     if kinds:
-        where.append("d.kind IN (%s)" % ",".join("?" for _ in kinds))
-        params.extend(kinds)
+        scope_where.append("d.kind IN (%s)" % ",".join("?" for _ in kinds))
+        scope_params.extend(kinds)
+
+    cap = max(1, int(limit))
+    if not (query and query.strip()):
+        if not wanted_tags:
+            return []
+        sql = (
+            "SELECT d.doc_id, d.title, d.kind, COALESCE(p.project, d.project) AS project, "
+            "d.status, d.trust, d.updated_at, d.sha256, d.frontmatter_json, "
+            "COALESCE(p.heading_path, d.title) AS heading_path, COALESCE(p.body, '') AS body "
+            "FROM documents d LEFT JOIN passages p ON p.doc_id = d.doc_id "
+            "AND p.ord = (SELECT MIN(p2.ord) FROM passages p2 WHERE p2.doc_id = d.doc_id) "
+            "WHERE " + (" AND ".join(scope_where) or "1=1") + " "
+            "ORDER BY (d.kind = 'receipt'), COALESCE(d.updated_at, d.created_at, '') DESC, d.doc_id ASC"
+        )
+        rows = conn.execute(sql, scope_params).fetchall()
+        out: list[dict] = []
+        for r in rows:
+            if not _doc_has_all_tags(r["frontmatter_json"], wanted_tags):
+                continue
+            out.append({
+                "doc_id": r["doc_id"],
+                "title": r["title"],
+                "kind": r["kind"],
+                "project": r["project"],
+                "status": r["status"],
+                "trust": r["trust"],
+                "heading_path": r["heading_path"],
+                "snippet": _excerpt(r["body"], ""),
+                "score": 1.0,
+                "updated_at": r["updated_at"] or "",
+                "sha256": r["sha256"] or "",
+            })
+            if len(out) >= cap:
+                break
+        return out
+
+    expr = query_fts_expression(query, synonym_groups=synonym_groups)
+    if not expr:
+        return []
+    where = ["passages_fts MATCH ?"] + scope_where
+    params: list = [expr] + scope_params
     sql = (
         "SELECT p.doc_id, p.heading_path, p.body, bm25(passages_fts, 8.0, 4.0, 2.0, 1.5) AS rank, "
-        "d.title, d.kind, COALESCE(p.project, d.project) AS project, d.status, d.trust, d.updated_at, d.sha256 "
+        "d.title, d.kind, COALESCE(p.project, d.project) AS project, d.status, d.trust, "
+        "d.updated_at, d.sha256, d.frontmatter_json "
         "FROM passages_fts JOIN passages p ON p.passage_id = passages_fts.rowid "
         "JOIN documents d ON d.doc_id = p.doc_id "
         "WHERE " + " AND ".join(where) + " ORDER BY rank LIMIT ?"
     )
     params.append(CANDIDATE_LIMIT)
     rows = conn.execute(sql, params).fetchall()
-    scope_where, scope_params = where[1:], params[1:-1]
 
     best: dict[str, dict] = {}
     for r in rows:
         if r["doc_id"] in best:
+            continue
+        if wanted_tags and not _doc_has_all_tags(r["frontmatter_json"], wanted_tags):
             continue
         score = -float(r["rank"])
         if project and r["project"] == project:
@@ -155,7 +216,6 @@ def search_vault(
         results.sort(key=lambda x: x["updated_at"], reverse=True)
         results.sort(key=lambda x: -x["score"])
 
-    cap = max(1, int(limit))
     if not _is_active(reranker):
         results = results[:cap]
         results = (reranker or NoOpReranker()).rerank(query, results)
@@ -166,7 +226,7 @@ def search_vault(
     # Aktif anlamsal reranker: kesim reranker'dan SONRA yapilir; sifir/az kelime ortusmesinde
     # ayni kapsamdaki en guncel belgeler "lexical_hit": False aday olarak havuza eklenir.
     if len(results) < cap:
-        results.extend(_recovery_candidates(conn, scope_where, scope_params, best, query))
+        results.extend(_recovery_candidates(conn, scope_where, scope_params, best, query, wanted_tags))
     pool = results[: min(len(results), max(cap * 3, RERANK_POOL_MIN))]
     results = list(reranker.rerank(query, pool))[:cap]
     for r in results:
@@ -176,11 +236,11 @@ def search_vault(
 
 
 def _recovery_candidates(conn, scope_where: list[str], scope_params: list, best: dict[str, dict],
-                         query: str) -> list[dict]:
+                         query: str, wanted_tags: set[str] | None = None) -> list[dict]:
     """FTS'te eslesmeyen ama kapsam filtrelerinden gecen en guncel belgeleri (ilk pasajla) dondurur."""
     sql = (
         "SELECT d.doc_id, d.title, d.kind, d.project, d.status, d.trust, d.updated_at, d.sha256, "
-        "p.heading_path, p.body FROM documents d "
+        "d.frontmatter_json, p.heading_path, p.body FROM documents d "
         "JOIN passages p ON p.doc_id = d.doc_id "
         "AND p.ord = (SELECT MIN(p2.ord) FROM passages p2 WHERE p2.doc_id = d.doc_id) "
         "WHERE " + (" AND ".join(scope_where) or "1=1") + " "
@@ -190,6 +250,8 @@ def _recovery_candidates(conn, scope_where: list[str], scope_params: list, best:
     out: list[dict] = []
     for r in rows:
         if r["doc_id"] in best:
+            continue
+        if wanted_tags and not _doc_has_all_tags(r["frontmatter_json"], wanted_tags):
             continue
         out.append({
             "doc_id": r["doc_id"],

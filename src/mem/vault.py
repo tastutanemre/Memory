@@ -640,10 +640,10 @@ def sync_index(vault_root, state_dir=None) -> dict:
         conn.close()
 
 
-def search_memory(vault_root, query: str, project: str | None = None, limit: int = 8,
+def search_memory(vault_root, query: str = "", project: str | None = None, limit: int = 8,
                   include_superseded: bool = False, include_archived: bool = False,
                   kind: str | None = None, kinds: list[str] | None = None,
-                  state_dir=None, reranker=None) -> list[dict]:
+                  state_dir=None, reranker=None, tags: list[str] | None = None) -> list[dict]:
     ctx = _ctx(vault_root, state_dir)
     klist = list(kinds) if kinds else ([kind] if kind else None)
     conn = store.connect(ctx.state_dir)
@@ -654,7 +654,7 @@ def search_memory(vault_root, query: str, project: str | None = None, limit: int
                                include_superseded=include_superseded,
                                include_archived=include_archived, kinds=klist,
                                reranker=_gate_external(ctx, reranker),
-                               synonym_groups=syn_groups)
+                               synonym_groups=syn_groups, tags=tags)
         if results:
             try:
                 store.record_usage(conn, [r["doc_id"] for r in results], "search")
@@ -1305,7 +1305,7 @@ def _render_topic_index_fit(topic_index: dict, remaining: int, slug: str | None)
     used = len(summary)
     for g in topic_index["groups"]:
         q_tag = json.dumps(g["tag"], ensure_ascii=False)
-        line = f"- **{g['tag']}** ({g['count']} not) → `memory_search(query={q_tag})`"
+        line = f"- **{g['tag']}** ({g['count']} not) → `memory_search(tags=[{q_tag}])`"
         if used + 1 + len(line) + len(footer) > remaining:
             break
         lines.append(line)

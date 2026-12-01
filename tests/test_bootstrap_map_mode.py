@@ -247,9 +247,11 @@ class BootstrapMapModeTests(IsolatedCase):
     def test_topic_index_tag_only_search_and_concrete_untagged_line(self):
         v, s = self.make_vault("personal")
         repo = self.make_repo("tag-only")
+        repo_other = self.make_repo("tag-other")
         vault.register_project(v, "tag-only", [str(repo)], state_dir=s)
+        vault.register_project(v, "tag-other", [str(repo_other)], state_dir=s)
 
-        # Two notes where the tag 'zilverorkide' appears ONLY in frontmatter tags (not title or body)
+        # Two notes where 'zilverorkide' appears ONLY in frontmatter tags (not title or body)
         d1 = vault.record_decision(
             v, "tag-only", "Birinci Not", "Gövdede etiket kelimesi geçmiyor",
             tags=["zilverorkide"], state_dir=s,
@@ -258,14 +260,39 @@ class BootstrapMapModeTests(IsolatedCase):
             v, "tag-only", "İkinci Not", "Başka bir düz açıklama metni",
             tags=["zilverorkide"], state_dir=s,
         )
+        # Ten distractor notes with 'zilverorkide' in BOTH title and body, but WITHOUT the tag
+        for i in range(1, 11):
+            vault.record_decision(
+                v, "tag-only", f"Zilverorkide Metin Notu {i}", f"Zilverorkide gövde içeriği varyant {i}",
+                tags=["diger"], state_dir=s, force=True,
+            )
+        # Cross-project note with the same tag (must NOT appear in tag-only scope)
+        vault.record_decision(
+            v, "tag-other", "Diğer Proje Etiketli", "Karşı proje notu",
+            tags=["zilverorkide"], state_dir=s,
+        )
+
         idx_res = vault.bootstrap_context(v, s, project="tag-only", mode="map")
-        self.assertIn('**zilverorkide** (2 not) → `memory_search(query="zilverorkide")`', idx_res["text"])
+        self.assertIn('**zilverorkide** (2 not) → `memory_search(tags=["zilverorkide"])`', idx_res["text"])
         self.assertNotIn("memory_search(...)", idx_res["text"])
 
-        # Executing the exact query suggested by the topic index must return BOTH notes
-        hits = vault.search_memory(v, "zilverorkide", project="tag-only", state_dir=s)
-        hit_ids = {h["doc_id"] for h in hits}
-        self.assertEqual(hit_ids, {d1["path"], d2["path"]})
+        # Exact tag lookup returns ONLY the 2 tagged notes in scope (0 distractors, 0 cross-project)
+        hits = vault.search_memory(v, "", project="tag-only", tags=["zilverorkide"], state_dir=s)
+        self.assertEqual({h["doc_id"] for h in hits}, {d1["path"], d2["path"]})
+
+        # MCP memory_search(tags=[...]) without query works identically
+        srv = mcp_server.McpServer(v, state_dir=s, default_cwd=str(repo))
+        resp = srv.call_tool("memory_search", {"cwd": str(repo), "tags": ["zilverorkide"]})
+        self.assertFalse(resp.get("isError", False))
+        payload = json.loads(resp["content"][0]["text"])
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual({r["doc_id"] for r in payload["results"]}, {d1["path"], d2["path"]})
+
+        # CLI `mem search --tag zilverorkide` without query works identically
+        cli_hits = self._cli_json(
+            "search", "--tag", "zilverorkide", "--profile", "personal", "--cwd", str(repo), "--json"
+        )
+        self.assertEqual({r["doc_id"] for r in cli_hits}, {d1["path"], d2["path"]})
 
     def test_cli_mcp_and_doctor_for_bootstrap_mode(self):
         v, s = self.make_vault("personal")

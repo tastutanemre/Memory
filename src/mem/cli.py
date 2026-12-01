@@ -139,10 +139,14 @@ def cmd_search(args) -> int:
     scope = _scope_or_exit(args, root)
     if scope["status"] != "ok":
         return _unregistered(args, scope)
+    q_str = " ".join(args.query or []).strip()
+    if not q_str and not args.tag:
+        raise ValueError("Arama sorgusu veya en az bir --tag gerekli.")
     reranker, _advisor = _advisor_hooks(args, root, sd)
-    res = vault.search_memory(root, " ".join(args.query), project=scope["project"], limit=args.limit,
+    res = vault.search_memory(root, q_str, project=scope["project"], limit=args.limit,
                               include_superseded=args.include_superseded,
-                              include_archived=args.include_archived, state_dir=sd, reranker=reranker)
+                              include_archived=args.include_archived, state_dir=sd,
+                              reranker=reranker, tags=args.tag)
     lines = []
     for i, r in enumerate(res, 1):
         lines.append(f"{i}. [{r['kind']}] {r['title']}  ({r['doc_id']})  skor={r['score']:.4g}\n   {r['snippet']}")
@@ -824,7 +828,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_rule)
 
     s = sub.add_parser("search", parents=[common, scoped, advisor_opt], help="hafızada ara")
-    s.add_argument("query", nargs="+")
+    s.add_argument("query", nargs="*")
+    s.add_argument("--tag", action="append", help="frontmatter etiket süzgeci (tekrarlanabilir; sorgusuz da çalışır)")
     s.add_argument("--limit", type=int, default=8)
     s.add_argument("--include-superseded", action="store_true")
     s.add_argument("--include-archived", action="store_true")
