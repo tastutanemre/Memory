@@ -28,7 +28,7 @@ from .lock import (
     resolve_in_vault,
     sha256_bytes,
 )
-from .search import search_vault
+from .search import search_vault, searchable_doc_where
 from .turkish import fold_tr, missing_query_terms
 
 __all__ = [
@@ -1196,27 +1196,14 @@ def _build_map_hint_entries(
 
 
 def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
-    """Gorev ipucu yokken: memory_search(tags=[...]) ile ayni gorunurluk kurallarindaki etiket dizini."""
-    if slug:
-        rows = conn.execute(
-            "SELECT doc_id, title, kind, project, frontmatter_json FROM documents "
-            "WHERE trust='trusted' AND status NOT IN ('superseded', 'archived') "
-            "AND doc_id NOT LIKE 'archive/%' "
-            "AND kind IN ('decision','knowledge','note','overview','rule') "
-            "AND (project = ? OR (project IS NULL AND kind != 'receipt')) "
-            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
-            "ORDER BY COALESCE(updated_at, created_at, '') DESC, doc_id ASC",
-            (slug,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT doc_id, title, kind, project, frontmatter_json FROM documents "
-            "WHERE trust='trusted' AND status NOT IN ('superseded', 'archived') "
-            "AND doc_id NOT LIKE 'archive/%' "
-            "AND kind IN ('decision','knowledge','note','overview','rule') "
-            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
-            "ORDER BY COALESCE(updated_at, created_at, '') DESC, doc_id ASC"
-        ).fetchall()
+    """Gorev ipucu yokken: memory_search(tags=[...]) ile birebir ayni belge secimini kullanan konu dizini."""
+    doc_where, doc_params = searchable_doc_where(project=slug)
+    rows = conn.execute(
+        "SELECT d.doc_id, d.title, d.kind, d.project, d.frontmatter_json FROM documents d "
+        "WHERE " + (" AND ".join(doc_where) or "1=1") + " "
+        "ORDER BY COALESCE(d.updated_at, d.created_at, '') DESC, d.doc_id ASC",
+        doc_params,
+    ).fetchall()
 
     total_docs = 0
     proj_docs = 0
@@ -1226,21 +1213,25 @@ def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
     untagged_samples: list[dict] = []
     for row in rows:
         doc_id = row["doc_id"]
-        if doc_id in skip:
-            continue
-        total_docs += 1
-        if slug and row["project"] is None:
-            shared_docs += 1
-        else:
-            proj_docs += 1
         tags = _doc_tags_from_frontmatter(row["frontmatter_json"])
-        if not tags:
+        if tags:
+            # Etiketli her aranabilir belge sayilir -> memory_search(tags=[t]) ile birebir esitlik
+            for t in tags:
+                tag_counts[t] = tag_counts.get(t, 0) + 1
+            total_docs += 1
+            if slug and row["project"] is None:
+                shared_docs += 1
+            else:
+                proj_docs += 1
+        elif doc_id not in skip and row["kind"] not in ("receipt", "threads", "session"):
+            total_docs += 1
+            if slug and row["project"] is None:
+                shared_docs += 1
+            else:
+                proj_docs += 1
             untagged += 1
             if len(untagged_samples) < 2:
                 untagged_samples.append({"doc_id": doc_id, "title": row["title"]})
-        else:
-            for t in tags:
-                tag_counts[t] = tag_counts.get(t, 0) + 1
 
     ranked = sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))
     top = ranked[:MAP_TOPIC_GROUPS]
@@ -1294,11 +1285,11 @@ def _render_topic_index_fit(topic_index: dict, remaining: int, slug: str | None)
         return "(bu kapsamda haritalanacak ek not yok; gerekirse memory_search kullan)"
     if slug:
         summary = (
-            f"Kapsamda toplam **{total}** aktif not "
+            f"Kapsamda toplam **{total}** aranabilir not "
             f"({topic_index['project_docs']} proje, {topic_index['shared_docs']} ortak)."
         )
     else:
-        summary = f"Kasada toplam **{total}** aktif not."
+        summary = f"Kasada toplam **{total}** aranabilir not."
     footer_extra = (
         f" (+{topic_index['extra_tags']} diğer etiket)" if topic_index["extra_tags"] > 0 else ""
     )

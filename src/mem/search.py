@@ -76,6 +76,41 @@ def _doc_has_all_tags(frontmatter_json: str | None, wanted: set[str]) -> bool:
     return wanted.issubset(doc_tags)
 
 
+def searchable_doc_where(
+    project: str | None = None,
+    include_superseded: bool = False,
+    include_archived: bool = False,
+    include_untrusted: bool = False,
+    kinds: list[str] | None = None,
+) -> tuple[list[str], list]:
+    """Belge duzeyinde (documents d) ortak gorunurluk ve kapsam kosullari."""
+    where: list[str] = []
+    params: list = []
+    if not include_untrusted:
+        where.append("d.trust = 'trusted'")
+    if not include_superseded:
+        where.append("d.status != 'superseded'")
+        where.append("d.doc_id NOT IN (SELECT older_doc_id FROM supersedes)")
+    if not include_archived:
+        where.append("d.status != 'archived'")
+        where.append("d.doc_id NOT LIKE 'archive/%'")
+    if project:
+        if include_archived:
+            where.append(
+                "((d.doc_id NOT LIKE 'archive/%' AND (d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))) "
+                "OR (d.doc_id LIKE 'archive/%' AND EXISTS "
+                "(SELECT 1 FROM passages p2 WHERE p2.doc_id = d.doc_id AND p2.project = ?)))"
+            )
+            params.extend([project, project])
+        else:
+            where.append("(d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))")
+            params.append(project)
+    if kinds:
+        where.append("d.kind IN (%s)" % ",".join("?" for _ in kinds))
+        params.extend(kinds)
+    return where, params
+
+
 def search_vault(
     conn,
     query: str = "",
@@ -122,30 +157,13 @@ def search_vault(
     # (b) query+tags aramasinda 300+ etiketsiz eslesme etiketli belgeyi CANDIDATE_LIMIT disina itemez.
     allowed_doc_ids: list[str] | None = None
     if wanted_tags:
-        doc_where: list[str] = []
-        doc_params: list = []
-        if not include_untrusted:
-            doc_where.append("d.trust = 'trusted'")
-        if not include_superseded:
-            doc_where.append("d.status != 'superseded'")
-            doc_where.append("d.doc_id NOT IN (SELECT older_doc_id FROM supersedes)")
-        if not include_archived:
-            doc_where.append("d.status != 'archived'")
-            doc_where.append("d.doc_id NOT LIKE 'archive/%'")
-        if project:
-            if include_archived:
-                doc_where.append(
-                    "((d.doc_id NOT LIKE 'archive/%' AND (d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))) "
-                    "OR (d.doc_id LIKE 'archive/%' AND EXISTS "
-                    "(SELECT 1 FROM passages p2 WHERE p2.doc_id = d.doc_id AND p2.project = ?)))"
-                )
-                doc_params.extend([project, project])
-            else:
-                doc_where.append("(d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))")
-                doc_params.append(project)
-        if kinds:
-            doc_where.append("d.kind IN (%s)" % ",".join("?" for _ in kinds))
-            doc_params.extend(kinds)
+        doc_where, doc_params = searchable_doc_where(
+            project=project,
+            include_superseded=include_superseded,
+            include_archived=include_archived,
+            include_untrusted=include_untrusted,
+            kinds=kinds,
+        )
         doc_sql = (
             "SELECT d.doc_id, d.title, d.kind, d.project, d.status, d.trust, d.updated_at, "
             "d.sha256, d.frontmatter_json FROM documents d "

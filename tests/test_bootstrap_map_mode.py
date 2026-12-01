@@ -301,20 +301,25 @@ class BootstrapMapModeTests(IsolatedCase):
         vault.register_project(v, "edge-a", [str(repo_a)], state_dir=s)
         vault.register_project(v, "edge-b", [str(repo_b)], state_dir=s)
 
-        # (1) Parity between topic index count and memory_search(tags=[...]) when draft + standalone rule share tag
+        # (1) Parity between topic index count and memory_search(tags=[...]) across active + draft + Kurallar.md + receipt
         c1 = vault.record_decision(v, "edge-a", "Önbellek Zaman Aşımı", "Redis TTL 10 dk olacak", tags=["esitlik"], state_dir=s)
-        c2 = vault.record_decision(v, "edge-a", "Kuyruk Tüketim Limiti", "Worker eşzamanlılığı 4 olacak", tags=["esitlik"], state_dir=s)
         self.assertEqual(c1["status"], "created")
-        self.assertEqual(c2["status"], "created")
         (v / "projects" / "edge-a" / "taslak-not.md").write_text(
             "---\ntitle: Taslak Not\nkind: note\nproject: edge-a\nstatus: draft\ntags:\n  - esitlik\n---\n\nTaslak.\n",
             encoding="utf-8",
         )
-        (v / "projects" / "edge-a" / "ayri-kural.md").write_text(
-            "---\ntitle: Ayrı Kural\nkind: rule\nproject: edge-a\nstatus: active\ntags:\n  - esitlik\n---\n\nKural.\n",
-            encoding="utf-8",
-        )
+        # Tag projects/edge-a/Kurallar.md and a session receipt with the same tag
+        kur_path = v / "projects" / "edge-a" / "Kurallar.md"
+        kur_txt = kur_path.read_text(encoding="utf-8")
+        kur_path.write_text(kur_txt.replace("status: active\n", "status: active\ntags:\n  - esitlik\n", 1), encoding="utf-8")
+        fin = vault.finish_session(v, "edge-a", "Etiketli makbuz testi", session_id="rec-tag", state_dir=s)
+        rec_path = v / fin["receipt"]
+        rec_txt = rec_path.read_text(encoding="utf-8")
+        rec_path.write_text(rec_txt.replace("status: active\n", "status: active\ntags:\n  - esitlik\n", 1), encoding="utf-8")
+
         idx = vault.bootstrap_context(v, s, project="edge-a", mode="map")
+        self.assertIn("aranabilir not", idx["text"])
+        self.assertNotIn("aktif not", idx["text"])
         esitlik_grp = [g for g in idx["topic_index"]["groups"] if g["tag"] == "esitlik"][0]
         tag_hits = vault.search_memory(v, "", project="edge-a", tags=["esitlik"], limit=20, state_dir=s)
         self.assertEqual(esitlik_grp["count"], 4)
