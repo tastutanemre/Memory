@@ -233,6 +233,16 @@ class SessionWritesAndUndoTests(IsolatedCase):
         self.assertTrue(m_note["modified_after"])
         self.assertIn(f"claude-{sid_evening}", m_note["later_writers"])
 
+        # Finishing both long-ID sessions produces TWO distinct receipts (second does NOT overwrite first),
+        # while repeating the exact same long ID updates the same receipt.
+        fin_m1 = vault.finish_session(v, "long-a", "Sabah kapanışı", session_id=sid_morning, harness="claude", state_dir=s)
+        fin_e = vault.finish_session(v, "long-a", "Akşam kapanışı", session_id=sid_evening, harness="claude", state_dir=s)
+        self.assertNotEqual(fin_m1["receipt"], fin_e["receipt"])
+        self.assertIn("Sabah kapanışı", (v / fin_m1["receipt"]).read_text(encoding="utf-8"))
+        self.assertIn("Akşam kapanışı", (v / fin_e["receipt"]).read_text(encoding="utf-8"))
+        fin_m2 = vault.finish_session(v, "long-a", "Sabah kapanışı güncel", session_id=sid_morning, harness="claude", state_dir=s)
+        self.assertEqual(fin_m2["receipt"], fin_m1["receipt"])
+
         # (2) Patching a project's own receipt records project metadata -> visible in own project, hidden in neighbor
         fin = vault.finish_session(v, "long-a", "İlk makbuz özeti", session_id="rec-orig", harness="claude", state_dir=s)
         rec_id = fin["receipt"]
@@ -317,6 +327,7 @@ class SessionWritesAndUndoTests(IsolatedCase):
                 project="mcp-flow", state_dir=s, session_id="warn-test", harness="claude",
             )
             self.assertEqual(p_res["status"], "patched")
+            self.assertEqual(p_res["writelog"], "failed")
             self.assertIn("writelog_warning", p_res)
             self.assertIn("Günlük hatasında bile not yazıldı", (v / r_dec["path"]).read_text(encoding="utf-8"))
         finally:

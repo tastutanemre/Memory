@@ -2381,11 +2381,12 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
                 sid_full = sid_full[len(harness) + 1 :]
             if not sid_full or sid_full == harness:
                 tag = harness
-                norm_sid = harness
+                key_sid = harness
             else:
                 norm_sid = sid_full[:24].rstrip("-")
                 tag = f"{harness}-{norm_sid}"
-            key = f"{slug}|{harness}|{norm_sid}"
+                key_sid = sid_full
+            key = f"{slug}|{harness}|{key_sid}"
         else:
             key = f"{slug}|{harness}|{summary_c}"
             tag = None
@@ -3047,6 +3048,7 @@ def _attach_session_meta(out: dict, sess: _Session) -> dict:
     if sess.session_tag:
         out["session"] = sess.session_tag
     if sess.writelog_error:
+        out["writelog"] = "failed"
         out["writelog_warning"] = (
             f"Not kaydedildi ancak oturum günlüğüne (writelog.jsonl) yazılamadı: {sess.writelog_error}"
         )
