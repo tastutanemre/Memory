@@ -324,6 +324,54 @@ class EvalQualitySuiteTests(IsolatedCase):
         self.assertEqual(len(inv), 1)
         self.assertEqual(inv[0]["unknown_fields"], ["forbiden"])
 
+        # (1) forbidden nesne ({}) olarak verilirse sessizce yok sayilmaz, --strict hata dondurur
+        bad_type_suite = self.root.parent / "hatali_tur.json"
+        bad_type_suite.write_text(
+            json.dumps({"cases": [{
+                "project": "proje-alfa", "query": "onbellek katmani", "expected": d1["path"], "forbidden": {"a": 1},
+            }]}),
+            encoding="utf-8",
+        )
+        rc_bt, out_bt = self._run_cli_eval(
+            "--cwd", str(self.repo_a), "--holdout", str(bad_type_suite), "--strict", "--json",
+        )
+        self.assertEqual(rc_bt, cli.EXIT_ERROR)
+        inv_bt = json.loads(out_bt)["holdout"]["invalid_cases"]
+        self.assertEqual(len(inv_bt), 1)
+        self.assertIn("forbidden", inv_bt[0]["reason"])
+
+        # (2) Komsu projedeki yazim hatasi aktif proje (proje-alfa) calistirmasini bozmamali
+        other_proj_typo = self.root.parent / "komsu_hatali.json"
+        other_proj_typo.write_text(
+            json.dumps({"cases": [
+                {"project": "proje-alfa", "query": "onbellek katmani", "expected": d1["path"]},
+                {"project": "proje-beta", "query": "komsu soru", "forbiden": [d2["path"]]},
+            ]}),
+            encoding="utf-8",
+        )
+        rc_op, out_op = self._run_cli_eval(
+            "--cwd", str(self.repo_a), "--holdout", str(other_proj_typo), "--strict", "--json",
+        )
+        self.assertEqual(rc_op, 0, msg=out_op)
+        self.assertEqual(json.loads(out_op)["holdout"]["invalid_cases"], [])
+
+        # (3) sorular[] genisletmesinde (yakin+serbest) ikinci ogenin hatasi ozgun index=1 olarak raporlanmali
+        sorular_idx = self.root.parent / "sorular_indeks.json"
+        sorular_idx.write_text(
+            json.dumps({"sorular": [
+                {"proje": "proje-alfa", "yakin": "onbellek katmani", "serbest": "hizli yanit", "hedef": d1["path"]},
+                {"proje": "proje-alfa", "query": "onbellek katmani", "forbiden": [d2["path"]]},
+            ]}),
+            encoding="utf-8",
+        )
+        rc_si, out_si = self._run_cli_eval(
+            "--cwd", str(self.repo_a), "--holdout", str(sorular_idx), "--strict", "--json",
+        )
+        self.assertEqual(rc_si, cli.EXIT_ERROR)
+        inv_si = json.loads(out_si)["holdout"]["invalid_cases"]
+        self.assertEqual(len(inv_si), 1)
+        self.assertEqual(inv_si[0]["index"], 1)
+
     def test_rejects_path_traversal_in_forbidden_list(self) -> None:
         bad_file = self.root.parent / "bad_holdout.json"
         bad_file.write_text(

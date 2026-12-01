@@ -2917,20 +2917,22 @@ def list_search_misses(vault_root, project: str | None = None) -> list[dict]:
     return out
 
 
-def _str_list(val) -> list[str]:
+def _parse_str_list(val, field_name: str) -> tuple[list[str], str | None]:
     if val is None:
-        return []
+        return [], None
     if isinstance(val, str):
         s = val.strip()
-        return [s] if s else []
+        return ([s] if s else []), None
     if isinstance(val, list):
         out: list[str] = []
         for item in val:
-            s = str(item or "").strip()
+            if not isinstance(item, str):
+                return [], f"alan türü geçersiz: {field_name}"
+            s = item.strip()
             if s:
                 out.append(s)
-        return out
-    return []
+        return out, None
+    return [], f"alan türü geçersiz: {field_name}"
 
 
 _KNOWN_HOLDOUT_KEYS = frozenset({
@@ -2954,28 +2956,42 @@ def _load_holdout_cases(path: Path, project: str | None = None) -> tuple[list[di
     Donus: (gecerli_vakalar, gecersiz_veya_taninmayan_alanli_vakalar)
     """
     data = json.loads(path.read_text(encoding="utf-8"))
-    raw_cases: list[dict] = []
+    raw_cases: list[tuple[int, dict]] = []
     invalid_cases: list[dict] = []
+    reported_invalid: set[tuple[int, str]] = set()
+
+    def _add_invalid(idx: int, reason: str, unknown_fields: list[str] | None = None) -> None:
+        key = (idx, reason)
+        if key in reported_invalid:
+            return
+        reported_invalid.add(key)
+        entry: dict = {"index": idx, "reason": reason}
+        if unknown_fields:
+            entry["unknown_fields"] = unknown_fields
+        invalid_cases.append(entry)
+
     if isinstance(data, list):
         for idx, x in enumerate(data):
             if isinstance(x, dict):
-                raw_cases.append(x)
+                raw_cases.append((idx, x))
             else:
-                invalid_cases.append({"index": idx, "reason": "nesne değil"})
+                _add_invalid(idx, "nesne değil")
     elif isinstance(data, dict):
         if isinstance(data.get("cases"), list):
             for idx, x in enumerate(data["cases"]):
                 if isinstance(x, dict):
-                    raw_cases.append(x)
+                    raw_cases.append((idx, x))
                 else:
-                    invalid_cases.append({"index": idx, "reason": "nesne değil"})
+                    _add_invalid(idx, "nesne değil")
         elif isinstance(data.get("sorular"), list):
             for idx, s in enumerate(data["sorular"]):
                 if not isinstance(s, dict):
-                    invalid_cases.append({"index": idx, "reason": "nesne değil"})
+                    _add_invalid(idx, "nesne değil")
+                    continue
+                proj = s.get("proje") or s.get("project") or project
+                if project and proj != project:
                     continue
                 unk = sorted(k for k in s.keys() if k not in _KNOWN_HOLDOUT_KEYS)
-                proj = s.get("proje") or s.get("project")
                 hedef = s.get("hedef") or s.get("expected")
                 extra = {
                     k: s[k]
@@ -2987,40 +3003,68 @@ def _load_holdout_cases(path: Path, project: str | None = None) -> tuple[list[di
                 added = False
                 for kind in ("yakin", "serbest"):
                     if s.get(kind):
-                        raw_cases.append({"project": proj, "query": s[kind], "expected": hedef, "kind": kind, **extra})
+                        raw_cases.append((idx, {"project": proj, "query": s[kind], "expected": hedef, "kind": kind, **extra}))
                         added = True
                 if s.get("query") and not s.get("yakin") and not s.get("serbest"):
-                    raw_cases.append({"project": proj, "query": s["query"], "expected": hedef, **extra})
+                    raw_cases.append((idx, {"project": proj, "query": s["query"], "expected": hedef, **extra}))
                     added = True
                 if not added:
-                    invalid_cases.append({"index": idx, "reason": "sorgu yok", **({"unknown_fields": unk} if unk else {})})
+                    _add_invalid(idx, "tanınmayan alan" if unk else "sorgu yok", unk or None)
         else:
-            invalid_cases.append({"index": 0, "reason": "cases veya sorular listesi yok"})
+            _add_invalid(0, "cases veya sorular listesi yok")
     else:
-        invalid_cases.append({"index": 0, "reason": "liste veya nesne bekleniyordu"})
+        _add_invalid(0, "liste veya nesne bekleniyordu")
+
     out: list[dict] = []
-    for idx, c in enumerate(raw_cases):
+    for idx, c in raw_cases:
+        proj = c.get("project") or c.get("proje") or project
+        if project and proj != project:
+            continue
         unk = list(c.get("_unknown_fields") or [])
         if not unk:
             unk = sorted(k for k in c.keys() if k not in _KNOWN_HOLDOUT_KEYS and k != "_unknown_fields")
         if unk:
-            invalid_cases.append({"index": idx, "reason": "tanınmayan alan", "unknown_fields": unk})
-        q = str(c.get("query") or "").strip()
-        exp_raw = str(c.get("expected") or c.get("hedef") or "").strip()
+            _add_invalid(idx, "tanınmayan alan", unk)
+        q_raw = c.get("query")
+        if q_raw is not None and not isinstance(q_raw, str):
+            _add_invalid(idx, "alan türü geçersiz: query")
+            continue
+        q = (q_raw or "").strip()
+        exp_val = c.get("expected") if c.get("expected") is not None else c.get("hedef")
+        if exp_val is not None and not isinstance(exp_val, str):
+            _add_invalid(idx, "alan türü geçersiz: expected")
+            continue
+        exp_raw = (exp_val or "").strip()
         exp = _check_note_path(exp_raw) if exp_raw else None
+
         forb_raw = c.get("forbidden") if c.get("forbidden") is not None else c.get("yasak")
-        forbidden = [_check_note_path(p) for p in _str_list(forb_raw)]
+        forb_list, forb_err = _parse_str_list(forb_raw, "forbidden")
+        if forb_err:
+            _add_invalid(idx, forb_err)
+            continue
+        forbidden = [_check_note_path(p) for p in forb_list]
+
         canary_raw = c.get("canary") if c.get("canary") is not None else c.get("kanarya")
-        canaries = _str_list(canary_raw)
-        expect_empty = bool(c.get("expect_empty") or c.get("bos_bekle"))
+        canaries, canary_err = _parse_str_list(canary_raw, "canary")
+        if canary_err:
+            _add_invalid(idx, canary_err)
+            continue
+
+        ee_raw = c.get("expect_empty") if "expect_empty" in c else c.get("bos_bekle")
+        if ee_raw is not None and not isinstance(ee_raw, bool):
+            _add_invalid(idx, "alan türü geçersiz: expect_empty")
+            continue
+        expect_empty = bool(ee_raw)
+
         tags_raw = c.get("tags") if c.get("tags") is not None else c.get("etiketler")
-        tags = _str_list(tags_raw)
+        tags, tags_err = _parse_str_list(tags_raw, "tags")
+        if tags_err:
+            _add_invalid(idx, tags_err)
+            continue
+
         if not q or (exp is None and not expect_empty and not forbidden and not canaries):
             if not unk:
-                invalid_cases.append({"index": idx, "reason": "eksik sorgu veya iddia"})
-            continue
-        proj = c.get("project") or c.get("proje") or project
-        if project and proj != project:
+                _add_invalid(idx, "eksik sorgu veya iddia")
             continue
         out.append({
             "project": proj,
