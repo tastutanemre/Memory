@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Protocol, runtime_checkable
 
-from .turkish import fold_tr, query_fts_expression, tokenize
+from .turkish import expand_synonyms, fold_tr, query_fts_expression, tokenize
 
 PROJECT_BOOST = 1.25
 KIND_BOOST = 1.15
@@ -33,19 +33,22 @@ def _is_active(reranker) -> bool:
     return reranker is not None and not isinstance(reranker, NoOpReranker)
 
 
-def _excerpt(body: str, query: str, width: int = 320) -> str:
+def _excerpt(body: str, query: str, width: int = 320,
+             synonym_groups: list[list[str]] | None = None) -> str:
     flat = re.sub(r"\s+", " ", body).strip()
     if len(flat) <= width:
         return flat
     low = flat.lower()
     pos = -1
-    for tok in tokenize(query):
+    q_toks = tokenize(query)
+    for tok in q_toks:
         i = low.find(tok.lower())
         if i != -1 and (pos == -1 or i < pos):
             pos = i
     if pos == -1:
         folded = fold_tr(flat)
-        for tok in tokenize(query):
+        extra_toks = [t for ex in expand_synonyms(query, synonym_groups) for t in tokenize(ex)]
+        for tok in q_toks + extra_toks:
             i = folded.find(fold_tr(tok))
             if i != -1 and (pos == -1 or i < pos):
                 pos = i
@@ -64,8 +67,9 @@ def search_vault(
     include_untrusted: bool = False,
     kinds: list[str] | None = None,
     reranker: SemanticReranker | None = None,
+    synonym_groups: list[list[str]] | None = None,
 ) -> list[dict]:
-    expr = query_fts_expression(query)
+    expr = query_fts_expression(query, synonym_groups=synonym_groups)
     if not expr:
         return []
     where = ["passages_fts MATCH ?"]
@@ -123,7 +127,7 @@ def search_vault(
             "status": r["status"],
             "trust": r["trust"],
             "heading_path": r["heading_path"],
-            "snippet": _excerpt(r["body"], query),
+            "snippet": _excerpt(r["body"], query, synonym_groups=synonym_groups),
             "score": score,
             "updated_at": r["updated_at"] or "",
         }

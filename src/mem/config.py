@@ -381,3 +381,50 @@ def resolve_project(vault_root, cwd) -> dict | None:
                 if n > best_len:
                     best, best_len = proj, n
     return best
+
+
+# ---------------------------------------------------------------- esanlamlilar (offline arama)
+
+
+def synonyms_file(vault_root) -> Path:
+    return Path(vault_root) / "synonyms.json"
+
+
+def _parse_synonym_groups(data) -> list[list[str]]:
+    """synonyms.json icerigini normalleştirilmiş esanlamli gruplarina (list[list[str]]) donusturur."""
+    raw_groups: list[list[str]] = []
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, list):
+                raw_groups.append([str(x).strip() for x in item if isinstance(x, str) and x.strip()])
+    elif isinstance(data, dict):
+        if isinstance(data.get("groups"), list):
+            for item in data["groups"]:
+                if isinstance(item, list):
+                    raw_groups.append([str(x).strip() for x in item if isinstance(x, str) and x.strip()])
+        else:
+            for k, v in data.items():
+                if not isinstance(k, str) or not k.strip():
+                    continue
+                if isinstance(v, list):
+                    grp = [k.strip()] + [str(x).strip() for x in v if isinstance(x, str) and x.strip()]
+                    raw_groups.append(grp)
+    return [g for g in raw_groups if len(g) >= 2]
+
+
+def load_synonyms(vault_root, strict: bool = False) -> list[list[str]]:
+    """Kasa icindeki istege bagli synonyms.json dosyasini yukler (yoksa [])."""
+    path = synonyms_file(vault_root)
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(read_text_retry(path))
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return []
+    if not isinstance(data, (list, dict)):
+        if strict:
+            raise ValueError("synonyms.json bir JSON nesnesi veya listesi olmalı.")
+        return []
+    return _parse_synonym_groups(data)
