@@ -117,61 +117,113 @@ def search_vault(
         scope_params.extend(kinds)
 
     cap = max(1, int(limit))
-    if not (query and query.strip()):
-        if not wanted_tags:
-            return []
-        sql = (
-            "SELECT d.doc_id, d.title, d.kind, COALESCE(p.project, d.project) AS project, "
-            "d.status, d.trust, d.updated_at, d.sha256, d.frontmatter_json, "
-            "COALESCE(p.heading_path, d.title) AS heading_path, COALESCE(p.body, '') AS body "
-            "FROM documents d LEFT JOIN passages p ON p.doc_id = d.doc_id "
-            "AND p.ord = (SELECT MIN(p2.ord) FROM passages p2 WHERE p2.doc_id = d.doc_id) "
-            "WHERE " + (" AND ".join(scope_where) or "1=1") + " "
+    # Etiket suzgeci varsa once kapsam icindeki uyumlu doc_id kumesini cikar:
+    # boylece (a) yalniz etiket aramasi cok projeli arsivde dogru proje pasajini acar,
+    # (b) query+tags aramasinda 300+ etiketsiz eslesme etiketli belgeyi CANDIDATE_LIMIT disina itemez.
+    allowed_doc_ids: list[str] | None = None
+    if wanted_tags:
+        doc_where: list[str] = []
+        doc_params: list = []
+        if not include_untrusted:
+            doc_where.append("d.trust = 'trusted'")
+        if not include_superseded:
+            doc_where.append("d.status != 'superseded'")
+            doc_where.append("d.doc_id NOT IN (SELECT older_doc_id FROM supersedes)")
+        if not include_archived:
+            doc_where.append("d.status != 'archived'")
+            doc_where.append("d.doc_id NOT LIKE 'archive/%'")
+        if project:
+            if include_archived:
+                doc_where.append(
+                    "((d.doc_id NOT LIKE 'archive/%' AND (d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))) "
+                    "OR (d.doc_id LIKE 'archive/%' AND EXISTS "
+                    "(SELECT 1 FROM passages p2 WHERE p2.doc_id = d.doc_id AND p2.project = ?)))"
+                )
+                doc_params.extend([project, project])
+            else:
+                doc_where.append("(d.project = ? OR (d.project IS NULL AND d.kind != 'receipt'))")
+                doc_params.append(project)
+        if kinds:
+            doc_where.append("d.kind IN (%s)" % ",".join("?" for _ in kinds))
+            doc_params.extend(kinds)
+        doc_sql = (
+            "SELECT d.doc_id, d.title, d.kind, d.project, d.status, d.trust, d.updated_at, "
+            "d.sha256, d.frontmatter_json FROM documents d "
+            "WHERE " + (" AND ".join(doc_where) or "1=1") + " "
             "ORDER BY (d.kind = 'receipt'), COALESCE(d.updated_at, d.created_at, '') DESC, d.doc_id ASC"
         )
-        rows = conn.execute(sql, scope_params).fetchall()
-        out: list[dict] = []
-        for r in rows:
-            if not _doc_has_all_tags(r["frontmatter_json"], wanted_tags):
-                continue
-            out.append({
-                "doc_id": r["doc_id"],
-                "title": r["title"],
-                "kind": r["kind"],
-                "project": r["project"],
-                "status": r["status"],
-                "trust": r["trust"],
-                "heading_path": r["heading_path"],
-                "snippet": _excerpt(r["body"], ""),
-                "score": 1.0,
-                "updated_at": r["updated_at"] or "",
-                "sha256": r["sha256"] or "",
-            })
-            if len(out) >= cap:
-                break
-        return out
+        matched_docs = [
+            r for r in conn.execute(doc_sql, doc_params).fetchall()
+            if _doc_has_all_tags(r["frontmatter_json"], wanted_tags)
+        ]
+        if not matched_docs:
+            return []
+        allowed_doc_ids = [r["doc_id"] for r in matched_docs]
+
+        if not (query and query.strip()):
+            out: list[dict] = []
+            for r in matched_docs[:cap]:
+                doc_id = r["doc_id"]
+                if project and include_archived and doc_id.startswith("archive/"):
+                    p = conn.execute(
+                        "SELECT heading_path, body, project FROM passages "
+                        "WHERE doc_id = ? AND project = ? ORDER BY ord ASC LIMIT 1",
+                        (doc_id, project),
+                    ).fetchone()
+                else:
+                    p = conn.execute(
+                        "SELECT heading_path, body, project FROM passages "
+                        "WHERE doc_id = ? ORDER BY ord ASC LIMIT 1",
+                        (doc_id,),
+                    ).fetchone()
+                out.append({
+                    "doc_id": doc_id,
+                    "title": r["title"],
+                    "kind": r["kind"],
+                    "project": (p["project"] if p and p["project"] is not None else r["project"]),
+                    "status": r["status"],
+                    "trust": r["trust"],
+                    "heading_path": p["heading_path"] if p else r["title"],
+                    "snippet": _excerpt(p["body"] if p else "", ""),
+                    "score": 1.0,
+                    "updated_at": r["updated_at"] or "",
+                    "sha256": r["sha256"] or "",
+                })
+            return out
+    elif not (query and query.strip()):
+        return []
 
     expr = query_fts_expression(query, synonym_groups=synonym_groups)
     if not expr:
         return []
     where = ["passages_fts MATCH ?"] + scope_where
     params: list = [expr] + scope_params
+    allowed_set = set(allowed_doc_ids) if allowed_doc_ids is not None else None
+    if allowed_doc_ids is not None and len(allowed_doc_ids) <= 500:
+        where.append("d.doc_id IN (%s)" % ",".join("?" for _ in allowed_doc_ids))
+        params.extend(allowed_doc_ids)
+        limit_clause = " ORDER BY rank LIMIT ?"
+        params.append(CANDIDATE_LIMIT)
+    elif allowed_doc_ids is not None:
+        limit_clause = " ORDER BY rank"
+    else:
+        limit_clause = " ORDER BY rank LIMIT ?"
+        params.append(CANDIDATE_LIMIT)
     sql = (
         "SELECT p.doc_id, p.heading_path, p.body, bm25(passages_fts, 8.0, 4.0, 2.0, 1.5) AS rank, "
         "d.title, d.kind, COALESCE(p.project, d.project) AS project, d.status, d.trust, "
         "d.updated_at, d.sha256, d.frontmatter_json "
         "FROM passages_fts JOIN passages p ON p.passage_id = passages_fts.rowid "
         "JOIN documents d ON d.doc_id = p.doc_id "
-        "WHERE " + " AND ".join(where) + " ORDER BY rank LIMIT ?"
+        "WHERE " + " AND ".join(where) + limit_clause
     )
-    params.append(CANDIDATE_LIMIT)
     rows = conn.execute(sql, params).fetchall()
 
     best: dict[str, dict] = {}
     for r in rows:
         if r["doc_id"] in best:
             continue
-        if wanted_tags and not _doc_has_all_tags(r["frontmatter_json"], wanted_tags):
+        if allowed_set is not None and r["doc_id"] not in allowed_set:
             continue
         score = -float(r["rank"])
         if project and r["project"] == project:

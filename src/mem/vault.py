@@ -1196,12 +1196,14 @@ def _build_map_hint_entries(
 
 
 def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
-    """Gorev ipucu yokken: kapsamdaki aktif/superseded olmayan notlarin etiket bazli konu dizini."""
+    """Gorev ipucu yokken: memory_search(tags=[...]) ile ayni gorunurluk kurallarindaki etiket dizini."""
     if slug:
         rows = conn.execute(
             "SELECT doc_id, title, kind, project, frontmatter_json FROM documents "
-            "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
-            "AND (project = ? OR (project IS NULL AND doc_id LIKE 'knowledge/%')) "
+            "WHERE trust='trusted' AND status NOT IN ('superseded', 'archived') "
+            "AND doc_id NOT LIKE 'archive/%' "
+            "AND kind IN ('decision','knowledge','note','overview','rule') "
+            "AND (project = ? OR (project IS NULL AND kind != 'receipt')) "
             "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
             "ORDER BY COALESCE(updated_at, created_at, '') DESC, doc_id ASC",
             (slug,),
@@ -1209,7 +1211,9 @@ def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
     else:
         rows = conn.execute(
             "SELECT doc_id, title, kind, project, frontmatter_json FROM documents "
-            "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
+            "WHERE trust='trusted' AND status NOT IN ('superseded', 'archived') "
+            "AND doc_id NOT LIKE 'archive/%' "
+            "AND kind IN ('decision','knowledge','note','overview','rule') "
             "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
             "ORDER BY COALESCE(updated_at, created_at, '') DESC, doc_id ASC"
         ).fetchall()

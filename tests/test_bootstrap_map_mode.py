@@ -294,6 +294,64 @@ class BootstrapMapModeTests(IsolatedCase):
         )
         self.assertEqual({r["doc_id"] for r in cli_hits}, {d1["path"], d2["path"]})
 
+    def test_tags_search_edge_cases_parity_candidate_limit_and_archive(self):
+        v, s = self.make_vault("personal")
+        repo_a = self.make_repo("edge-a")
+        repo_b = self.make_repo("edge-b")
+        vault.register_project(v, "edge-a", [str(repo_a)], state_dir=s)
+        vault.register_project(v, "edge-b", [str(repo_b)], state_dir=s)
+
+        # (1) Parity between topic index count and memory_search(tags=[...]) when draft + standalone rule share tag
+        c1 = vault.record_decision(v, "edge-a", "Önbellek Zaman Aşımı", "Redis TTL 10 dk olacak", tags=["esitlik"], state_dir=s)
+        c2 = vault.record_decision(v, "edge-a", "Kuyruk Tüketim Limiti", "Worker eşzamanlılığı 4 olacak", tags=["esitlik"], state_dir=s)
+        self.assertEqual(c1["status"], "created")
+        self.assertEqual(c2["status"], "created")
+        (v / "projects" / "edge-a" / "taslak-not.md").write_text(
+            "---\ntitle: Taslak Not\nkind: note\nproject: edge-a\nstatus: draft\ntags:\n  - esitlik\n---\n\nTaslak.\n",
+            encoding="utf-8",
+        )
+        (v / "projects" / "edge-a" / "ayri-kural.md").write_text(
+            "---\ntitle: Ayrı Kural\nkind: rule\nproject: edge-a\nstatus: active\ntags:\n  - esitlik\n---\n\nKural.\n",
+            encoding="utf-8",
+        )
+        idx = vault.bootstrap_context(v, s, project="edge-a", mode="map")
+        esitlik_grp = [g for g in idx["topic_index"]["groups"] if g["tag"] == "esitlik"][0]
+        tag_hits = vault.search_memory(v, "", project="edge-a", tags=["esitlik"], limit=20, state_dir=s)
+        self.assertEqual(esitlik_grp["count"], 4)
+        self.assertEqual(len(tag_hits), 4)
+
+        # (2) query + tags with >300 untagged strong FTS matches must NOT crowd out the 1 tagged match
+        target = vault.record_decision(
+            v, "edge-a", "Hedef Etiketli Not", "kalabalikterim hedef tekil",
+            tags=["hedefetiket"], state_dir=s,
+        )
+        for i in range(308):
+            (v / "projects" / "edge-a" / f"kalabalik-{i:03d}.md").write_text(
+                f"---\ntitle: kalabalikterim {i}\nkind: note\nproject: edge-a\nstatus: active\n---\n\n"
+                f"kalabalikterim kalabalikterim kalabalikterim {i}\n",
+                encoding="utf-8",
+            )
+        qt_hits = vault.search_memory(
+            v, "kalabalikterim", project="edge-a", tags=["hedefetiket"], state_dir=s,
+        )
+        self.assertEqual([h["doc_id"] for h in qt_hits], [target["path"]])
+
+        # (3) Multi-project monthly archive with include_archived=True and tag-only search finds project B's section
+        (v / "archive" / "2026-12.md").write_text(
+            "---\ntitle: Arşiv 2026-12\nkind: note\nstatus: archived\ntags:\n  - arsivetiket\n---\n\n"
+            "# Arşiv 2026-12\n\n"
+            "<!-- proje: edge-a -->\n## 2026-12-01 · edge-a kartı\n\nEdge A arşiv metni.\n\n"
+            "<!-- proje: edge-b -->\n## 2026-12-02 · edge-b kartı\n\nEdge B arşiv metni.\n",
+            encoding="utf-8",
+        )
+        arch_hits = vault.search_memory(
+            v, "", project="edge-b", tags=["arsivetiket"], include_archived=True, state_dir=s,
+        )
+        self.assertEqual(len(arch_hits), 1)
+        self.assertEqual(arch_hits[0]["doc_id"], "archive/2026-12.md")
+        self.assertIn("edge-b kartı", arch_hits[0]["heading_path"])
+        self.assertIn("Edge B arşiv metni", arch_hits[0]["snippet"])
+
     def test_cli_mcp_and_doctor_for_bootstrap_mode(self):
         v, s = self.make_vault("personal")
         repo = self.make_repo("cli-map")
