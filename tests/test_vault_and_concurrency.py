@@ -510,7 +510,7 @@ class FinishSessionTests(VaultBase):
             session_id=long_suffix,
             harness="antigravity", state_dir=self.state,
         )
-        self.assertEqual(r1["session_tag"], f"antigravity-{long_suffix[:24]}")
+        self.assertEqual(r1["session_tag"], f"antigravity-{long_suffix}")
         self.assertEqual(r1["session_tag"], r2["session_tag"])
         self.assertEqual(r1["receipt"], r2["receipt"])
 

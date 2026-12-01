@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 from . import SERVER_NAME, __version__, config, vault
@@ -75,6 +76,7 @@ TOOLS = [
                              "supersedes": _STR_LIST, "sources": _STR_LIST, "tags": _STR_LIST,
                              "force": {"type": "boolean"},
                              "shared": {"type": "boolean", "description": "true: karar projeye değil knowledge/kararlar/ altına yazılır"},
+                             "session_id": _STR, "harness": _STR,
                              **_SCOPE_PROPS}, ["title", "decision"]),
     },
     {
@@ -84,6 +86,7 @@ TOOLS = [
                              "tags": _STR_LIST,
                              "supersedes": {"type": "string", "description": "yerine geçilecek mevcut kural metni (arşive taşınır)"},
                              "remove": {"type": "boolean", "description": "true ise verilen rule metniyle eşleşen mevcut kuralı kaldırıp arşive taşır"},
+                             "session_id": _STR, "harness": _STR,
                              **_SCOPE_PROPS}, ["rule"]),
     },
     {
@@ -91,6 +94,7 @@ TOOLS = [
         "description": "Notu sha256 kilidiyle yamalar; her 'old' metni dosyada tam 1 kez geçmeli.",
         "inputSchema": _obj({"path": _STR, "expected_sha256": _STR,
                              "edits": {"type": "array", "items": _obj({"old": _STR, "new": _STR}, ["old", "new"])},
+                             "session_id": _STR, "harness": _STR,
                              **_SCOPE_PROPS}, ["path", "expected_sha256", "edits"]),
     },
     {
@@ -107,6 +111,18 @@ TOOLS = [
         "description": "Arama beklenen notu kaçırdığında (query, expected) çiftini ölçüm/eşanlamlı adayı için kasaya kaydeder.",
         "inputSchema": _obj({"query": _STR, "expected": _STR, "note": _STR, **_SCOPE_PROPS},
                             ["query", "expected"]),
+    },
+    {
+        "name": "memory_session_writes",
+        "description": "Oturumda değişen notları, yedek durumunu ve sonradan başka oturum/dış değişiklik olup olmadığını salt okunur listeler (state_dir/writelog.jsonl, 30 gün).",
+        "inputSchema": _obj({"session_id": _STR, "harness": _STR,
+                             "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                             **_SCOPE_PROPS}, []),
+    },
+    {
+        "name": "memory_session_undo",
+        "description": "Belirtilen oturum için salt okunur geri alma planı (önizleme) üretir; hiçbir dosyaya dokunmaz.",
+        "inputSchema": _obj({"session_id": _STR, "harness": _STR, **_SCOPE_PROPS}, ["session_id"]),
     },
 ]
 
@@ -166,6 +182,17 @@ class McpServer:
         # Son BASARILI memory_bootstrap(cwd=...) calisma alani; IDE sunucuyu kayitsiz bir dizinde
         # (ör. %USERPROFILE%) baslattiginda cwd'siz sonraki cagrilar icin guvenli yedek.
         self._bootstrapped_cwd: str | None = None
+        # Surec ici varsayilan oturum kimligi: session_id verilmeyen decide/rule/patch/finish
+        # yazimlarini ayni oturumda toplar; kimliksiz memory_finish bitince sonraki oturum icin yenilenir.
+        self._default_session_id: str | None = None
+
+    def _effective_session_id(self, args: dict) -> str:
+        raw = args.get("session_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        if self._default_session_id is None:
+            self._default_session_id = uuid.uuid4().hex[:12]
+        return self._default_session_id
 
     def _live_hooks(self):
         try:
@@ -308,38 +335,62 @@ class McpServer:
                 heading=a.get("heading"), start_line=a.get("start_line"), end_line=a.get("end_line"),
             ))
         if name == "memory_decide":
+            effective_harness = configured_harness or a.get("harness") or "mcp"
             return _text(vault.record_decision(
                 vr, None if shared else slug, _req(a, "title"), _req(a, "decision"), context=a.get("context") or "",
                 alternatives=a.get("alternatives") or "", rationale=a.get("rationale") or "",
                 supersedes=a.get("supersedes"), sources=a.get("sources"), tags=a.get("tags"),
-                force=bool(a.get("force")), state_dir=sd, actor=actor, advisor=self.advisor))
+                force=bool(a.get("force")), state_dir=sd, actor=actor, advisor=self.advisor,
+                session_id=self._effective_session_id(a), harness=effective_harness))
         if name == "memory_rule":
             rscope = a.get("scope") or slug or "global"
             if scope["scope"] == "project" and rscope not in ("global", slug):
                 raise ValueError(f"Bu çalışma alanı '{slug}' projesine ait; '{rscope}' kapsamına kural yazılamaz.")
+            effective_harness = configured_harness or a.get("harness") or "mcp"
             return _text(vault.add_rule(
                 vr, rscope, _req(a, "rule"), a.get("reason") or "", state_dir=sd, actor=actor,
                 tags=a.get("tags"), supersedes=a.get("supersedes"), remove=bool(a.get("remove")),
+                session_id=self._effective_session_id(a), harness=effective_harness,
             ))
         if name == "memory_patch":
             edits = a.get("edits")
             if not isinstance(edits, list):
                 raise ValueError("edits bir liste olmalı")
+            effective_harness = configured_harness or a.get("harness") or "mcp"
             return _text(vault.patch_note(vr, _req(a, "path"), _req(a, "expected_sha256"), edits,
-                                          state_dir=sd, project=slug, actor=actor))
+                                          state_dir=sd, project=slug, actor=actor,
+                                          session_id=self._effective_session_id(a), harness=effective_harness))
         if name == "memory_finish":
             target = slug if slug else str(vr)
             effective_harness = configured_harness or a.get("harness") or "mcp"
-            return _text(vault.finish_session(
+            explicit_sid = isinstance(a.get("session_id"), str) and bool(a["session_id"].strip())
+            sid = self._effective_session_id(a)
+            res = vault.finish_session(
                 vr, target, _req(a, "summary"), open_threads=a.get("open_threads"), refs=a.get("refs"),
-                session_id=a.get("session_id"), harness=effective_harness, state_dir=sd,
+                session_id=sid, harness=effective_harness, state_dir=sd,
                 close_threads=a.get("close_threads"), threads_mode=a.get("threads_mode"),
-                add_threads=a.get("add_threads")))
+                add_threads=a.get("add_threads"))
+            if not explicit_sid:
+                self._default_session_id = None
+            return _text(res)
         if name == "memory_search_miss":
             target = slug if slug else str(vr)
             return _text(vault.record_search_miss(
                 vr, target, _req(a, "query"), _req(a, "expected"),
                 note=a.get("note") or "", state_dir=sd, actor=actor, reranker=self.reranker))
+        if name == "memory_session_writes":
+            raw_lim = a.get("limit")
+            if raw_lim is not None and (isinstance(raw_lim, bool) or not isinstance(raw_lim, int)):
+                raise ValueError("limit tamsayı olmalı")
+            return _text(vault.session_writes(
+                vr, session_id=a.get("session_id"), harness=a.get("harness"),
+                project=slug, limit=raw_lim or 50, state_dir=sd,
+            ))
+        if name == "memory_session_undo":
+            return _text(vault.session_undo_preview(
+                vr, _req(a, "session_id"), harness=a.get("harness"),
+                project=slug, state_dir=sd,
+            ))
         raise KeyError(name)
 
     # --- JSON-RPC
