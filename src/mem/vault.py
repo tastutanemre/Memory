@@ -701,17 +701,24 @@ def _match_sections(sections: list[dict], heading: str) -> list[dict]:
     return []
 
 
-def _format_section_result(doc_id: str, full_sha: str, meta: dict, matched: list[dict]) -> dict:
+def _format_section_result(
+    doc_id: str,
+    full_sha: str,
+    meta: dict,
+    matched: list[dict],
+    include_frontmatter: bool = True,
+) -> dict:
     ranges = [[s["start_line"], s["end_line"]] for s in matched]
     out: dict = {
         "path": doc_id,
         "sha256": full_sha,
-        "frontmatter": meta,
         "partial": True,
         "heading": matched[0]["heading"],
         "ranges": ranges,
         "section": "\n\n".join(s["text"] for s in matched if s["text"]),
     }
+    if include_frontmatter:
+        out["frontmatter"] = meta
     if len(matched) == 1:
         out["start_line"] = matched[0]["start_line"]
         out["end_line"] = matched[0]["end_line"]
@@ -757,7 +764,8 @@ def read_note(
     full_sha = sha256_bytes(raw)
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
     meta, body = parse_markdown(text)
-    title = str(meta.get("title") or full.stem)
+    first_h1 = next((ln.lstrip("#").strip() for ln in body.splitlines() if ln.startswith("# ")), "")
+    title = str(meta.get("title") or first_h1 or full.stem)
     is_archive = doc_id.startswith("archive/")
 
     if is_archive and project:
@@ -773,7 +781,7 @@ def read_note(
             avail = list(dict.fromkeys(s["heading"] for s in allowed))
             hint = (", erişilebilir başlıklar: " + ", ".join(avail[:12])) if avail else " (bu projeye ait bölüm yok)"
             raise VaultError(f"Arşiv bölümü bulunamadı veya erişim yok: {heading!r}{hint}")
-        return _format_section_result(doc_id, full_sha, meta, matched)
+        return _format_section_result(doc_id, full_sha, meta, matched, include_frontmatter=False)
 
     _assert_access(doc_id, meta, project)
     if not has_heading and not has_lines:

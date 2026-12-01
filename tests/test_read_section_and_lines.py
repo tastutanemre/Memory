@@ -135,6 +135,7 @@ class ReadSectionAndLinesTests(IsolatedCase):
         self.assertNotIn("Beta gizli arşiv notu.", res["section"])
         self.assertNotIn("Genel arşiv metni.", res["section"])
         self.assertNotIn("content", res)
+        self.assertNotIn("frontmatter", res)
 
         # Alpha, Beta'nin veya genel arsivin bolumunu okuyamaz ve hata mesaji Beta basligini sizdirmaz
         with self.assertRaises(VaultError) as cm:
@@ -200,6 +201,16 @@ class ReadSectionAndLinesTests(IsolatedCase):
         self.assertEqual(r10["total_lines"], 10)
         with self.assertRaises(VaultError):
             vault.read_note(self.root, rel, project="alpha", start_line=11)
+
+        # 4) UTF-8 BOM + '...' ile kapanan YAML frontmatter govdeye karismamali
+        bom_rel = "projects/alpha/BomNot.md"
+        (self.root / bom_rel).write_bytes(
+            ("\ufeff---\ntitle: BOM Notu\nproject: alpha\n...\nGiriş paragrafı.\n\n## Alt\nİçerik.\n").encode("utf-8")
+        )
+        bom_res = vault.read_note(self.root, bom_rel, project="alpha", heading="BOM Notu")
+        self.assertEqual(bom_res["start_line"], 5)
+        self.assertNotIn("title: BOM Notu", bom_res["section"])
+        self.assertIn("Giriş paragrafı.", bom_res["section"])
 
 
 if __name__ == "__main__":

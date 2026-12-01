@@ -363,14 +363,17 @@ def doc_passages(doc_id: str, body: str, title: str, project: str | None) -> lis
 
 
 def _body_start_line(full_text: str) -> tuple[int, str]:
-    """Tam dosya metninden (govdenin 1-tabanli baslangic satiri, govde metni) dondurur."""
+    """Tam dosya metninden (govdenin 1-tabanli baslangic satiri, govde metni) dondurur.
+
+    parse_markdown ile ayni kural: UTF-8 BOM (\ufeff) ve YAML '...' kapanisini destekler.
+    """
     norm = full_text.replace("\r\n", "\n")
     lines = norm.split("\n")
-    if lines and lines[0].strip() == "---":
+    if lines and lines[0].lstrip("\ufeff").strip() == "---":
         for i in range(1, len(lines)):
-            if lines[i].strip() == "---":
+            if lines[i].strip() in ("---", "..."):
                 return i + 2, "\n".join(lines[i + 1 :])
-    return 1, norm
+    return 1, norm.lstrip("\ufeff")
 
 
 def _extract_heading_sections(lines: list[str], base_line: int, title: str, project: str | None) -> list[dict]:
