@@ -1003,9 +1003,9 @@ class CliEndToEndTests(IsolatedCase):
         budget_chk = [c for c in doc_json["checks"] if c["name"] == "Bootstrap kural bütçesi"]
         self.assertEqual(len(budget_chk), 1)
         self.assertEqual(budget_chk[0]["level"], "PASS")
-        # Kurallar >= 6000 kr olunca doctor WARN verir
+        # Kurallar >= %75 (9000 kr / 12000 varsayilan butce) olunca doctor WARN verir
         (vault_dir / "Kurallar.md").write_text(
-            (vault_dir / "Kurallar.md").read_text(encoding="utf-8") + ("x" * 6000) + "\n", encoding="utf-8"
+            (vault_dir / "Kurallar.md").read_text(encoding="utf-8") + ("x" * 9000) + "\n", encoding="utf-8"
         )
         out_w, _ = self.run_cli("doctor", "--json")
         budget_warn = [c for c in json.loads(out_w)["checks"] if c["name"] == "Bootstrap kural bütçesi"][0]
@@ -1028,8 +1028,8 @@ class CliEndToEndTests(IsolatedCase):
         self.run_cli("project", "add", "alpha", "--root", str(repo_a), "--name", "Alpha", "--tag", "python")
         self.run_cli("project", "add", "beta", "--root", str(repo_b), "--name", "Beta", "--tag", "rust")
 
-        # Tag-matched global rule pushes alpha over 8000 chars while beta stays small
-        vault.add_rule(vault_dir, "global", "Alpha için çok uzun kural " + ("a" * 8100),
+        # Tag-matched global rule pushes alpha over 12000 default budget while beta stays small
+        vault.add_rule(vault_dir, "global", "Alpha için çok uzun kural " + ("a" * 12100),
                        tags=["python"], state_dir=None)
         out, _ = self.run_cli("doctor", "--json")
         doc = json.loads(out)
@@ -1037,7 +1037,7 @@ class CliEndToEndTests(IsolatedCase):
         chk = [c for c in doc["checks"] if c["name"] == "Bootstrap kural bütçesi"][0]
         self.assertEqual(chk["level"], "WARN")
         self.assertIn("alpha", chk["detail"])
-        self.assertIn(">8000", chk["detail"])
+        self.assertIn(">12000", chk["detail"])
         self.assertNotIn("beta", chk["detail"])
 
         # Missing projects/beta/Kurallar.md produces 0 chars and no error

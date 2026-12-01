@@ -453,7 +453,8 @@ def _normalize_tags(tags: list[str] | None) -> list[str]:
 
 
 def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
-                     description: str = "", state_dir=None, tags: list[str] | None = None) -> dict:
+                     description: str = "", state_dir=None, tags: list[str] | None = None,
+                     budget_chars: int | None = None) -> dict:
     if not SLUG_RE.match(slug or ""):
         raise VaultError("Proje slug'i yalnız küçük harf, rakam ve tire içerebilir (örn. order-service).")
     if isinstance(repo_roots, (str, Path)):
@@ -462,6 +463,7 @@ def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
     if not roots:
         raise VaultError("En az bir repo kökü gerekli.")
     norm_tags = _normalize_tags(tags) if tags is not None else None
+    valid_budget = config.validate_budget_chars(budget_chars) if budget_chars is not None else None
     ctx = _ctx(vault_root, state_dir)
     now = _now()
     with _Session(ctx) as sess:
@@ -474,6 +476,8 @@ def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
                 entry = {"slug": slug, "name": name or slug, "roots": roots, "description": desc}
                 if norm_tags is not None:
                     entry["tags"] = norm_tags
+                if valid_budget is not None:
+                    entry["bootstrap_budget_chars"] = valid_budget
                 projects.append(entry)
                 action = "created"
             else:
@@ -487,6 +491,8 @@ def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
                     entry["description"] = desc
                 if norm_tags is not None:
                     entry["tags"] = norm_tags
+                if valid_budget is not None:
+                    entry["bootstrap_budget_chars"] = valid_budget
                 action = "updated"
             sess.snapshot("projects.json")
             config.save_projects(ctx.vault_root, projects)
@@ -504,7 +510,10 @@ def register_project(vault_root, slug: str, repo_roots, name: str | None = None,
             sess.sync()
             _refresh_hub(sess, slug)
             sess.sync()
-    return {"status": action, "slug": slug, "name": pname, "roots": entry["roots"], "tags": entry.get("tags", [])}
+    out = {"status": action, "slug": slug, "name": pname, "roots": entry["roots"], "tags": entry.get("tags", [])}
+    if "bootstrap_budget_chars" in entry:
+        out["bootstrap_budget_chars"] = entry["bootstrap_budget_chars"]
+    return out
 
 
 # ---------------------------------------------------------------- hub
@@ -730,6 +739,19 @@ def _format_section_result(
     return out
 
 
+def _record_read_hit(root: Path, state_dir, doc_id: str) -> None:
+    """Basarili memory_read cagrisini kasa disindaki state_dir/index.sqlite3 doc_usage tablosuna isler."""
+    try:
+        ctx = _ctx(root, state_dir)
+        conn = store.connect(ctx.state_dir)
+        try:
+            store.record_usage(conn, [doc_id], "read")
+        finally:
+            conn.close()
+    except (sqlite3.Error, ValueError, OSError):
+        pass
+
+
 def read_note(
     vault_root,
     path: str,
@@ -781,10 +803,12 @@ def read_note(
             avail = list(dict.fromkeys(s["heading"] for s in allowed))
             hint = (", erişilebilir başlıklar: " + ", ".join(avail[:12])) if avail else " (bu projeye ait bölüm yok)"
             raise VaultError(f"Arşiv bölümü bulunamadı veya erişim yok: {heading!r}{hint}")
+        _record_read_hit(root, state_dir, doc_id)
         return _format_section_result(doc_id, full_sha, meta, matched, include_frontmatter=False)
 
     _assert_access(doc_id, meta, project)
     if not has_heading and not has_lines:
+        _record_read_hit(root, state_dir, doc_id)
         return {"path": doc_id, "sha256": full_sha, "frontmatter": meta, "body": body, "content": text}
 
     if has_heading:
@@ -802,6 +826,7 @@ def read_note(
             avail = list(dict.fromkeys(s["heading"] for s in all_secs))
             hint = (", mevcut başlıklar: " + ", ".join(avail[:12])) if avail else ""
             raise VaultError(f"Bölüm bulunamadı: {heading!r}{hint}")
+        _record_read_hit(root, state_dir, doc_id)
         return _format_section_result(doc_id, full_sha, meta, matched)
 
     all_lines = text.splitlines()
@@ -812,6 +837,7 @@ def read_note(
     e_ln = min(total, int(end_line)) if end_line is not None else total
     if s_ln > total:
         raise VaultError(f"start_line ({s_ln}) dosya satır sayısını ({total}) aşıyor.")
+    _record_read_hit(root, state_dir, doc_id)
     return {
         "path": doc_id,
         "sha256": full_sha,
@@ -1040,13 +1066,14 @@ def _trim_tail(text: str, limit: int, min_keep: int | None = None) -> str:
 
 
 def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None = None,
-                      task_hint: str | None = None, budget_chars: int = 8000, reranker=None,
+                      task_hint: str | None = None, budget_chars: int | None = None, reranker=None,
                       harness: str | None = None, tags: list[str] | None = None) -> dict:
     root = Path(os.path.abspath(str(vault_root)))
     scope = resolve_scope(root, cwd=cwd, project=project)
     if scope["status"] != "ok":
         return scope
     slug = scope["project"]
+    budget_chars = config.resolve_bootstrap_budget(root, project=slug, override=budget_chars)
     ctx = _ctx(root, state_dir)
     conn = store.connect(ctx.state_dir)
     try:
@@ -1152,6 +1179,7 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
         "last_session": last_display,
         "relevant": relevant,
         "sources": sources,
+        "budget_chars": budget_chars,
         "text": text,
     }
 

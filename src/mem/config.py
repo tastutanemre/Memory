@@ -383,6 +383,48 @@ def resolve_project(vault_root, cwd) -> dict | None:
     return best
 
 
+# ---------------------------------------------------------------- bootstrap butcesi
+
+DEFAULT_BOOTSTRAP_BUDGET = 12000
+MIN_BOOTSTRAP_BUDGET = 500
+MAX_BOOTSTRAP_BUDGET = 50000
+
+
+def validate_budget_chars(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("budget_chars tamsayı olmalı.")
+    if value < MIN_BOOTSTRAP_BUDGET or value > MAX_BOOTSTRAP_BUDGET:
+        raise ValueError(f"budget_chars {MIN_BOOTSTRAP_BUDGET}..{MAX_BOOTSTRAP_BUDGET} aralığında olmalı.")
+    return value
+
+
+def resolve_bootstrap_budget(
+    vault_root, project: str | None = None, override: int | None = None, strict: bool = False
+) -> int:
+    """Oncelik sirasi: cagri override -> proje bootstrap_budget_chars -> kasa bootstrap_budget_chars -> 12000."""
+    if override is not None:
+        return validate_budget_chars(override)
+    if project:
+        proj = get_project(vault_root, project)
+        if proj and proj.get("bootstrap_budget_chars") is not None:
+            try:
+                return validate_budget_chars(proj["bootstrap_budget_chars"])
+            except ValueError:
+                if strict:
+                    raise
+    try:
+        meta = read_vault_meta(vault_root)
+    except ValueError:
+        meta = {}
+    if meta.get("bootstrap_budget_chars") is not None:
+        try:
+            return validate_budget_chars(meta["bootstrap_budget_chars"])
+        except ValueError:
+            if strict:
+                raise
+    return DEFAULT_BOOTSTRAP_BUDGET
+
+
 # ---------------------------------------------------------------- esanlamlilar (offline arama)
 
 
