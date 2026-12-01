@@ -356,14 +356,17 @@ def cmd_audit(args) -> int:
     sm = res["summary"]
     lines = [
         f"Hafıza doğruluk denetimi (salt okuma, taranan={res['scanned_docs']}): "
-        f"kırık bağlantı={sm['broken_links']}, eskimiş={sm['stale_completed']}, doğrulanamadı={sm['unverified']}"
+        f"kırık bağlantı={sm['broken_links']} ({sm['broken_link_targets']} hedef), "
+        f"eskimiş adayı={sm['stale_completed']}, doğrulanamadı={sm['unverified']}"
     ]
-    if res["broken_links"]:
-        lines.append("\n## Kırık bağlantılar")
-        for b in res["broken_links"]:
-            lines.append(f"- {b['doc_id']}:{b['line']} → {b['target']} ({b['link_type']})")
+    if res["broken_link_groups"]:
+        lines.append("\n## Kırık bağlantılar (hedefe göre)")
+        for g in res["broken_link_groups"]:
+            sample = ", ".join(f"{s['doc_id']}:{s['line']}" for s in g["sources"][:4])
+            more = f" (+{g['count'] - 4})" if g["count"] > 4 else ""
+            lines.append(f"- {g['target']} ({g['count']} kaynak: {sample}{more})")
     if res["stale_completed"]:
-        lines.append("\n## Eskimiş (sonradan tamamlanma kanıtı var)")
+        lines.append("\n## Eskimiş adayları (sonradan tamamlanma kanıtı var; kesin hüküm değildir)")
         for s in res["stale_completed"]:
             ids = ", ".join(s["matched_ids"])
             lines.append(

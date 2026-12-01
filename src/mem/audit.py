@@ -124,8 +124,8 @@ def _extract_work_ids(text: str) -> set[str]:
 
 
 def _sentence_has_completion_for_id(text: str, target_ids: set[str]) -> str | None:
-    """Hedef kimliklerden biriyle ayni yan-cumlede soru/olumsuzlama/alt-parca olmadan tamamlanma kaniti arar."""
-    for raw_line in (text or "").replace("\r\n", "\n").split("\n"):
+    """Hedef kimliklerden biriyle ayni yan-cumlede (kod bloklari haric) tamamlanma kaniti arar."""
+    for _line_no, raw_line in _iter_non_code_lines((text or "").replace("\r\n", "\n")):
         s = raw_line.strip()
         if not s:
             continue
@@ -429,8 +429,10 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
         ]
         for it in items:
             work_ids = it["work_ids"]
-            # Bu acik konuyu acan makbuz varsa tarihini bul (daha eski makbuzlar yanlis pozitif uretmesin)
+            # Bu acik konuyu acan makbuz varsa kesin saatini bul; yalniz gun bazli acik tarih varsa
+            # ayni gun icindeki (muhtemelen daha onceki saatteki) makbuzlar sonradan gelmis sayilmaz.
             opened_dt = it["explicit_date"]
+            opened_date_only = opened_dt is not None
             opened_receipt_ids: set[str] = set()
             norm_thread_text = fold_tr(it["text"])
             for ev in proj_evidence:
@@ -441,12 +443,14 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
                     after_open = raw_ev_body.split("**Açık konular:**", 1)[1]
                     if norm_thread_text and norm_thread_text in fold_tr(after_open):
                         opened_receipt_ids.add(ev["doc_id"])
-                        if opened_dt is None or ev["dt"] < opened_dt:
+                        if opened_dt is None or opened_date_only or ev["dt"] < opened_dt:
                             opened_dt = ev["dt"]
+                            opened_date_only = False
             # Acilis tarihi acik degilse ve acan makbuz yoksa dosyanin mtime'ini alt sinir al;
             # boylece elle eklenen yeni acik konu daha eski bir makbuzla yanlislikla kapatilmaz.
             if opened_dt is None and t_mtime > 0:
                 opened_dt = datetime.fromtimestamp(t_mtime).replace(microsecond=0)
+                opened_date_only = False
 
             # Yalniz kesin is/PR/ticket kimligi varsa (salt thread ID haric) tamamlanma kaniti ara
             matchable_ids = {wid for wid in work_ids if not wid.startswith("thread:")}
@@ -455,8 +459,12 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
                 for ev in proj_evidence:
                     if ev["doc_id"] in opened_receipt_ids:
                         continue
-                    if opened_dt is not None and ev["dt"] < opened_dt:
-                        continue
+                    if opened_dt is not None:
+                        if opened_date_only:
+                            if ev["dt"].date() <= opened_dt.date():
+                                continue
+                        elif ev["dt"] < opened_dt:
+                            continue
                     excerpt = _sentence_has_completion_for_id(ev["body"], matchable_ids)
                     if excerpt is not None:
                         matched = sorted(_extract_work_ids(excerpt) & matchable_ids)
@@ -471,7 +479,7 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
 
             if found_ev is not None:
                 stale_completed.append({
-                    "classification": "eskimiş",
+                    "classification": "eskimiş adayı",
                     "signal": "completion_evidence",
                     "doc_id": t_doc_id,
                     "project": t_proj,
@@ -499,16 +507,26 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
                     ),
                 })
 
+    grouped: dict[str, list[dict]] = {}
+    for b in broken_links:
+        grouped.setdefault(b["target"], []).append({"doc_id": b["doc_id"], "line": b["line"], "link_type": b["link_type"]})
+    broken_link_groups = [
+        {"target": tgt, "count": len(srcs), "sources": srcs}
+        for tgt, srcs in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    ]
+
     return {
         "status": "ok",
         "read_only": True,
         "project": project,
         "scanned_docs": scanned_docs,
         "broken_links": broken_links,
+        "broken_link_groups": broken_link_groups,
         "stale_completed": stale_completed,
         "unverified": unverified,
         "summary": {
             "broken_links": len(broken_links),
+            "broken_link_targets": len(broken_link_groups),
             "stale_completed": len(stale_completed),
             "unverified": len(unverified),
         },

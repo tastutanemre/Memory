@@ -91,7 +91,7 @@ class MemoryAuditTests(IsolatedCase):
         res = vault.audit_memory(v, project="audit-work", state_dir=s)
         self.assertEqual(len(res["stale_completed"]), 1)
         st = res["stale_completed"][0]
-        self.assertEqual(st["classification"], "eskimiş")
+        self.assertEqual(st["classification"], "eskimiş adayı")
         self.assertIn("PR #42", st["text"])
         self.assertEqual(st["matched_ids"], ["pr:42"])
         self.assertEqual(st["evidence_path"], fin2["receipt"])
@@ -230,10 +230,37 @@ class MemoryAuditTests(IsolatedCase):
         # (1) & (2) ONLY PR #7204 (at exact file line 12) is stale_completed; #7201, #7203, #7205, #7206 stay unverified
         self.assertEqual(len(res["stale_completed"]), 1)
         st = res["stale_completed"][0]
+        self.assertEqual(st["classification"], "eskimiş adayı")
         self.assertEqual(st["matched_ids"], ["pr:7204"])
         self.assertEqual(st["line"], 12)
         unv_by_line = {u["line"]: u["text"] for u in res["unverified"]}
         self.assertEqual(set(unv_by_line.keys()), {10, 11, 13, 14})
+
+        # (4) Code block in an active receipt ("PR #7524 birleştirildi") + date-only same-day thread
+        # must NOT produce false positives; duplicate broken targets are grouped in broken_link_groups.
+        (v / "projects" / "audit-edge" / "ikinci-kirik.md").write_text(
+            "---\ntitle: İkinci Kırık\nkind: note\nproject: audit-edge\nstatus: active\n---\n\n[[yok-wiki]]\n",
+            encoding="utf-8",
+        )
+        t_path.write_text(
+            t_path.read_text(encoding="utf-8")
+            + "- [ ] PR #7524 kod bloğu örneği testi\n"
+            + "- [ ] 2026-12-01 PR #7525 aynı gün kaynak kuralı\n",
+            encoding="utf-8",
+        )
+        (v / "receipts" / "2026-12").mkdir(parents=True, exist_ok=True)
+        (v / "receipts" / "2026-12" / "kod-ve-ayni-gun.md").write_text(
+            "---\ntitle: Kod ve Aynı Gün\nkind: receipt\nproject: audit-edge\nstatus: active\n"
+            "created_at: '2026-12-01T14:00:00'\nupdated_at: '2026-12-01T14:00:00'\n---\n\n"
+            "# Makbuz\n\nPR #7525 birleştirildi.\n\n```text\nPR #7524 birleştirildi.\n```\n",
+            encoding="utf-8",
+        )
+        res2 = vault.audit_memory(v, project="audit-edge", state_dir=s)
+        stale_ids = {cid for item in res2["stale_completed"] for cid in item["matched_ids"]}
+        self.assertNotIn("pr:7524", stale_ids)
+        self.assertNotIn("pr:7525", stale_ids)
+        yok_grp = [g for g in res2["broken_link_groups"] if g["target"] == "yok-wiki"][0]
+        self.assertEqual(yok_grp["count"], 2)
 
 
 if __name__ == "__main__":
