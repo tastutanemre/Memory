@@ -245,6 +245,82 @@ class SessionWritesAndUndoTests(IsolatedCase):
         self.assertEqual([n["doc_id"] for n in own_w["notes"]], [rec_id])
         neighbor_w = vault.session_writes(v, session_id="rec-patch-sess", harness="claude", project="long-b", state_dir=s)
         self.assertEqual(neighbor_w["notes"], [])
+        self.assertEqual(neighbor_w["out_of_scope_writes"], 1)
+
+    def test_mcp_default_session_id_rotation_and_writelog_failure_warning(self):
+        v, s = self.make_vault("personal")
+        repo = self.make_repo("mcp-flow")
+        vault.register_project(v, "mcp-flow", [str(repo)], state_dir=s)
+
+        srv = mcp_server.McpServer(v, state_dir=s, default_cwd=str(repo), default_harness="claude-desktop")
+
+        # 1. Unnamed decide + rule + patch + finish ALL share the same MCP default session
+        r_dec = json.loads(srv.call_tool("memory_decide", {
+            "cwd": str(repo), "title": "Kimliksiz Karar", "decision": "Otomatik oturum kimliği testi",
+        })["content"][0]["text"])
+        r_rule = json.loads(srv.call_tool("memory_rule", {
+            "cwd": str(repo), "rule": "Kimliksiz kural ekleme testi",
+        })["content"][0]["text"])
+        r_patch = json.loads(srv.call_tool("memory_patch", {
+            "cwd": str(repo), "path": r_dec["path"], "expected_sha256": r_dec["sha256"],
+            "edits": [{"old": "Otomatik oturum kimliği testi", "new": "Otomatik oturum kimliği güncellendi"}],
+        })["content"][0]["text"])
+        r_fin1 = json.loads(srv.call_tool("memory_finish", {
+            "cwd": str(repo), "summary": "Birinci kimliksiz oturum özeti",
+        })["content"][0]["text"])
+
+        sid1 = r_fin1["session"]
+        self.assertEqual(r_dec["session"], sid1)
+        self.assertEqual(r_rule["session"], sid1)
+        self.assertEqual(r_patch["session"], sid1)
+        self.assertEqual(r_fin1["session_tag"], sid1)
+
+        w1 = json.loads(srv.call_tool("memory_session_writes", {
+            "cwd": str(repo), "session_id": sid1,
+        })["content"][0]["text"])
+        w1_docs = {n["doc_id"] for n in w1["notes"]}
+        self.assertIn(r_dec["path"], w1_docs)
+        self.assertIn("projects/mcp-flow/Kurallar.md", w1_docs)
+        self.assertIn(r_fin1["receipt"], w1_docs)
+
+        # 2. Second unnamed memory_finish on the SAME McpServer rotates to a NEW session and preserves 1st receipt
+        r_fin2 = json.loads(srv.call_tool("memory_finish", {
+            "cwd": str(repo), "summary": "İkinci kimliksiz oturum özeti",
+        })["content"][0]["text"])
+        self.assertNotEqual(r_fin2["session"], sid1)
+        self.assertNotEqual(r_fin2["receipt"], r_fin1["receipt"])
+        self.assertIn("Birinci kimliksiz oturum özeti", (v / r_fin1["receipt"]).read_text(encoding="utf-8"))
+
+        # Explicit session_id twice still updates the SAME receipt (idempotent retry preserved)
+        r_exp1 = json.loads(srv.call_tool("memory_finish", {
+            "cwd": str(repo), "summary": "Sabit ilk", "session_id": "sabit-tekrar",
+        })["content"][0]["text"])
+        r_exp2 = json.loads(srv.call_tool("memory_finish", {
+            "cwd": str(repo), "summary": "Sabit güncel", "session_id": "sabit-tekrar",
+        })["content"][0]["text"])
+        self.assertEqual(r_exp1["receipt"], r_exp2["receipt"])
+
+        # 3. Unassigned writes (session=None) are counted instead of silently dropped
+        vault.record_decision(v, "mcp-flow", "Oturumsuz Karar", "Kimliksiz doğrudan çağrı", state_dir=s)
+        summary_all = vault.session_writes(v, project="mcp-flow", state_dir=s)
+        self.assertGreaterEqual(summary_all["unassigned_writes"], 1)
+
+        # 4. If writelog.jsonl write fails (e.g. path blocked by directory), note still saves AND warning is returned
+        wpath = writelog.writelog_path(s)
+        wpath.unlink()
+        wpath.mkdir()
+        try:
+            cur_sha = vault.read_note(v, r_dec["path"], project="mcp-flow", state_dir=s)["sha256"]
+            p_res = vault.patch_note(
+                v, r_dec["path"], cur_sha,
+                [{"old": "Otomatik oturum kimliği güncellendi", "new": "Günlük hatasında bile not yazıldı"}],
+                project="mcp-flow", state_dir=s, session_id="warn-test", harness="claude",
+            )
+            self.assertEqual(p_res["status"], "patched")
+            self.assertIn("writelog_warning", p_res)
+            self.assertIn("Günlük hatasında bile not yazıldı", (v / r_dec["path"]).read_text(encoding="utf-8"))
+        finally:
+            wpath.rmdir()
 
 
 if __name__ == "__main__":

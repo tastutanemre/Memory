@@ -166,6 +166,7 @@ class _Session:
         self._tx_dirty: list[str] | None = None
         self._tx_events: list[tuple] | None = None
         self._tx_writelog: list[dict] | None = None
+        self.writelog_error: str | None = None
 
     def __enter__(self):
         self._lock.acquire()
@@ -210,8 +211,8 @@ class _Session:
             if self._tx_writelog:
                 try:
                     writelog.append_writelog(self.ctx.state_dir, self._tx_writelog, now=_now())
-                except OSError:
-                    pass
+                except OSError as w_exc:
+                    self.writelog_error = str(w_exc)
         except BaseException as exc:
             rb_errors: list[str] = []
             try:
@@ -300,8 +301,8 @@ class _Session:
         else:
             try:
                 writelog.append_writelog(self.ctx.state_dir, [wrec], now=_now())
-            except OSError:
-                pass
+            except OSError as w_exc:
+                self.writelog_error = str(w_exc)
         return sha
 
     def sync(self) -> dict:
@@ -1700,7 +1701,10 @@ def _write_decision(sess: _Session, ctx: _Ctx, slug: str | None, folder: str, no
         if slug:
             _refresh_hub(sess, slug)
             sess.sync()
-    return {"status": "created", "path": doc_id, "sha256": sha, "superseded": old_ids, "dlp_categories": cats}
+    return _attach_session_meta(
+        {"status": "created", "path": doc_id, "sha256": sha, "superseded": old_ids, "dlp_categories": cats},
+        sess,
+    )
 
 
 def _check_not_already_superseded(sess: _Session, old_ids: list[str]) -> None:
@@ -1915,8 +1919,11 @@ def add_rule(vault_root, scope: str, rule_text: str = "", reason: str = "", stat
                 arch_id = _archive_rule(sess, doc_id, old_line, f"kaldırıldı: {rsn or 'remove'}", now)
                 sha = sess.write(doc_id, new_text, "rule_remove")
                 sess.sync()
-            return {"status": "removed", "path": doc_id, "removed_line": old_line, "archived": [arch_id],
-                    "sha256": sha, "dlp_categories": cats}
+            return _attach_session_meta(
+                {"status": "removed", "path": doc_id, "removed_line": old_line, "archived": [arch_id],
+                 "sha256": sha, "dlp_categories": cats},
+                sess,
+            )
 
         raw_tags = list(tags or [])
         vals, cats = _shield_all(sess, [rule_text, reason] + raw_tags)
@@ -1949,7 +1956,7 @@ def add_rule(vault_root, scope: str, rule_text: str = "", reason: str = "", stat
     if superseded_line is not None:
         out["superseded_line"] = superseded_line
         out["archived"] = arch_ids
-    return out
+    return _attach_session_meta(out, sess)
 
 
 # ---------------------------------------------------------------- yama
@@ -1994,8 +2001,11 @@ def patch_note(vault_root, path: str, expected_sha256: str, edits: list[dict], s
         if slug and "/kararlar/" in doc_id and config.get_project(ctx.vault_root, slug):
             if _refresh_hub(sess, slug):
                 sess.sync()
-    return {"status": "patched", "path": doc_id, "sha256": sha, "previous_sha256": current,
-            "dlp_categories": sorted(cats)}
+    return _attach_session_meta(
+        {"status": "patched", "path": doc_id, "sha256": sha, "previous_sha256": current,
+         "dlp_categories": sorted(cats)},
+        sess,
+    )
 
 
 # ---------------------------------------------------------------- oturum bitirme
@@ -2466,7 +2476,7 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
                         result["unmatched_close"] = unmatched_close
                 result["archived"] = sorted(set(archived))
             sess.sync()
-    return result
+    return _attach_session_meta(result, sess)
 
 
 def _parse_receipt_dt(meta: dict, st_mtime: float) -> datetime:
@@ -3033,6 +3043,16 @@ def eval_search_misses(
 # ---------------------------------------------------------------- oturum yazim dokumu & geri alma onizlemesi
 
 
+def _attach_session_meta(out: dict, sess: _Session) -> dict:
+    if sess.session_tag:
+        out["session"] = sess.session_tag
+    if sess.writelog_error:
+        out["writelog_warning"] = (
+            f"Not kaydedildi ancak oturum günlüğüne (writelog.jsonl) yazılamadı: {sess.writelog_error}"
+        )
+    return out
+
+
 def _doc_visible_in_scope(doc_id: str, rec_project: str | None, scope_project: str | None) -> bool:
     if scope_project is None:
         return True
@@ -3194,14 +3214,16 @@ def session_writes(
     visible_rows = [r for r in all_rows if _doc_visible_in_scope(r["doc_id"], r.get("project"), project)]
 
     if not (session_id and str(session_id).strip()):
-        # Oturum verilmediyse son oturum ozetlerini listele
+        # Oturum verilmediyse son oturum ozetlerini ve oturumsuz yazim sayisini listele
         by_sess: dict[tuple[str, str], dict] = {}
+        unassigned_writes = 0
         for r in visible_rows:
             s_tag = r.get("session")
-            if not s_tag:
-                continue
             h_tag = r.get("harness") or r.get("actor") or "mcp"
             if harness and h_tag != slugify(harness, 20):
+                continue
+            if not s_tag:
+                unassigned_writes += 1
                 continue
             key = (s_tag, h_tag)
             rec = by_sess.get(key)
@@ -3217,6 +3239,7 @@ def session_writes(
             "status": "ok",
             "retention_days": writelog.WRITELOG_RETENTION_DAYS,
             "project": project,
+            "unassigned_writes": unassigned_writes,
             "sessions": [
                 {
                     "session": s["session"],
@@ -3229,7 +3252,9 @@ def session_writes(
             ],
         }
 
-    matched = [r for r in visible_rows if _match_session_row(r, str(session_id), harness)]
+    matched_all = [r for r in all_rows if _match_session_row(r, str(session_id), harness)]
+    matched = [r for r in matched_all if _doc_visible_in_scope(r["doc_id"], r.get("project"), project)]
+    out_of_scope_writes = len(matched_all) - len(matched)
     pairs = sorted({(r["session"], r.get("harness") or r.get("actor") or "mcp") for r in matched})
     if not pairs:
         return {
@@ -3238,6 +3263,7 @@ def session_writes(
             "project": project,
             "session": str(session_id),
             "harness": slugify(harness, 20) if harness else None,
+            "out_of_scope_writes": out_of_scope_writes,
             "notes": [],
         }
 
@@ -3257,6 +3283,7 @@ def session_writes(
         "session": pairs[0][0] if len(pairs) == 1 else str(session_id),
         "harness": pairs[0][1] if len(pairs) == 1 else None,
         "matched_sessions": [{"session": s, "harness": h} for s, h in pairs],
+        "out_of_scope_writes": out_of_scope_writes,
         "notes": notes[: max(1, int(limit))],
     }
 
@@ -3273,8 +3300,9 @@ def session_undo_preview(
         raise ValueError("session_id zorunludur.")
     ctx = _ctx(vault_root, state_dir)
     all_rows = writelog.load_writelog(ctx.state_dir, now=_now())
-    visible_rows = [r for r in all_rows if _doc_visible_in_scope(r["doc_id"], r.get("project"), project)]
-    matched = [r for r in visible_rows if _match_session_row(r, str(session_id), harness)]
+    matched_all = [r for r in all_rows if _match_session_row(r, str(session_id), harness)]
+    matched = [r for r in matched_all if _doc_visible_in_scope(r["doc_id"], r.get("project"), project)]
+    out_of_scope_writes = len(matched_all) - len(matched)
     pairs = sorted({(r["session"], r.get("harness") or r.get("actor") or "mcp") for r in matched})
     if len(pairs) > 1:
         labels = ", ".join(f"{s} ({h})" for s, h in pairs)
@@ -3287,6 +3315,7 @@ def session_undo_preview(
             "project": project,
             "session": str(session_id),
             "harness": slugify(harness, 20) if harness else None,
+            "out_of_scope_writes": out_of_scope_writes,
             "notes": [],
             "summary": {"candidates": 0, "skipped": 0, "already_at_target": 0},
         }
@@ -3305,6 +3334,7 @@ def session_undo_preview(
         "project": project,
         "session": s_tag,
         "harness": h_tag,
+        "out_of_scope_writes": out_of_scope_writes,
         "notes": notes,
         "summary": {
             "candidates": sum(1 for n in notes if n["undo_action"] == "candidate"),

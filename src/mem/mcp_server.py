@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 from . import SERVER_NAME, __version__, config, vault
@@ -181,6 +182,17 @@ class McpServer:
         # Son BASARILI memory_bootstrap(cwd=...) calisma alani; IDE sunucuyu kayitsiz bir dizinde
         # (ör. %USERPROFILE%) baslattiginda cwd'siz sonraki cagrilar icin guvenli yedek.
         self._bootstrapped_cwd: str | None = None
+        # Surec ici varsayilan oturum kimligi: session_id verilmeyen decide/rule/patch/finish
+        # yazimlarini ayni oturumda toplar; kimliksiz memory_finish bitince sonraki oturum icin yenilenir.
+        self._default_session_id: str | None = None
+
+    def _effective_session_id(self, args: dict) -> str:
+        raw = args.get("session_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        if self._default_session_id is None:
+            self._default_session_id = uuid.uuid4().hex[:12]
+        return self._default_session_id
 
     def _live_hooks(self):
         try:
@@ -329,7 +341,7 @@ class McpServer:
                 alternatives=a.get("alternatives") or "", rationale=a.get("rationale") or "",
                 supersedes=a.get("supersedes"), sources=a.get("sources"), tags=a.get("tags"),
                 force=bool(a.get("force")), state_dir=sd, actor=actor, advisor=self.advisor,
-                session_id=a.get("session_id"), harness=effective_harness))
+                session_id=self._effective_session_id(a), harness=effective_harness))
         if name == "memory_rule":
             rscope = a.get("scope") or slug or "global"
             if scope["scope"] == "project" and rscope not in ("global", slug):
@@ -338,7 +350,7 @@ class McpServer:
             return _text(vault.add_rule(
                 vr, rscope, _req(a, "rule"), a.get("reason") or "", state_dir=sd, actor=actor,
                 tags=a.get("tags"), supersedes=a.get("supersedes"), remove=bool(a.get("remove")),
-                session_id=a.get("session_id"), harness=effective_harness,
+                session_id=self._effective_session_id(a), harness=effective_harness,
             ))
         if name == "memory_patch":
             edits = a.get("edits")
@@ -347,15 +359,20 @@ class McpServer:
             effective_harness = configured_harness or a.get("harness") or "mcp"
             return _text(vault.patch_note(vr, _req(a, "path"), _req(a, "expected_sha256"), edits,
                                           state_dir=sd, project=slug, actor=actor,
-                                          session_id=a.get("session_id"), harness=effective_harness))
+                                          session_id=self._effective_session_id(a), harness=effective_harness))
         if name == "memory_finish":
             target = slug if slug else str(vr)
             effective_harness = configured_harness or a.get("harness") or "mcp"
-            return _text(vault.finish_session(
+            explicit_sid = isinstance(a.get("session_id"), str) and bool(a["session_id"].strip())
+            sid = self._effective_session_id(a)
+            res = vault.finish_session(
                 vr, target, _req(a, "summary"), open_threads=a.get("open_threads"), refs=a.get("refs"),
-                session_id=a.get("session_id"), harness=effective_harness, state_dir=sd,
+                session_id=sid, harness=effective_harness, state_dir=sd,
                 close_threads=a.get("close_threads"), threads_mode=a.get("threads_mode"),
-                add_threads=a.get("add_threads")))
+                add_threads=a.get("add_threads"))
+            if not explicit_sid:
+                self._default_session_id = None
+            return _text(res)
         if name == "memory_search_miss":
             target = slug if slug else str(vr)
             return _text(vault.record_search_miss(

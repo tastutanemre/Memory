@@ -94,6 +94,10 @@ def cmd_project_list(args) -> int:
     return EXIT_OK
 
 
+def _cli_session_id(args) -> str | None:
+    return getattr(args, "session", None) or os.environ.get("MEM_SESSION_ID") or None
+
+
 def cmd_decide(args) -> int:
     root, sd = _vault_ctx(args)
     scope = _scope_or_exit(args, root)
@@ -104,7 +108,7 @@ def cmd_decide(args) -> int:
         root, None if args.shared else scope["project"], args.title, args.decision, context=args.context or "",
         alternatives=args.alternatives or "", rationale=args.rationale or "", supersedes=args.supersedes,
         sources=args.source, tags=args.tag, force=args.force, state_dir=sd, actor="cli",
-        advisor=advisor, session_id=args.session, harness=args.harness)
+        advisor=advisor, session_id=_cli_session_id(args), harness=args.harness)
     if res["status"] == "advisor_warning":
         warn_lines = "\n".join(f"  - {w}" for w in res["warnings"])
         _out(args, res, f"DANIŞMAN UYARISI: {res['message']}\n{warn_lines}\nMevcut: {res.get('existing') or '-'}")
@@ -127,7 +131,7 @@ def cmd_rule(args) -> int:
         raise vault.VaultError(f"Bu çalışma alanı '{scope['project']}' projesine ait; '{rscope}' kapsamına yazılamaz.")
     res = vault.add_rule(root, rscope, args.rule, args.reason or "", state_dir=sd, actor="cli",
                          tags=args.tag, supersedes=args.supersedes, remove=args.remove,
-                         session_id=args.session, harness=args.harness)
+                         session_id=_cli_session_id(args), harness=args.harness)
     if res["status"] == "removed":
         _out(args, res, f"Kural kaldırıldı: {res['path']}\n{res['removed_line']}")
     else:
@@ -256,7 +260,7 @@ def cmd_finish(args) -> int:
         return _unregistered(args, scope)
     target = scope["project"] or str(root)
     res = vault.finish_session(root, target, args.summary, open_threads=args.thread, refs=args.ref,
-                               session_id=args.session, harness=args.harness, state_dir=sd,
+                               session_id=_cli_session_id(args), harness=args.harness, state_dir=sd,
                                close_threads=args.close_thread, threads_mode=args.threads_mode,
                                add_threads=args.add_thread)
     _out(args, res, f"Makbuz: {res['receipt']}\nOturum: {res['session_tag']}"
@@ -284,8 +288,9 @@ def cmd_patch(args) -> int:
         return _unregistered(args, scope)
     res = vault.patch_note(root, args.path, args.sha256, [{"old": args.old, "new": args.new}], state_dir=sd,
                            project=scope["project"], actor="cli",
-                           session_id=args.session, harness=args.harness)
-    _out(args, res, f"Yamalandı: {res['path']}\nYeni sha256: {res['sha256']}")
+                           session_id=_cli_session_id(args), harness=args.harness)
+    warn = f"\nUyarı: {res['writelog_warning']}" if res.get("writelog_warning") else ""
+    _out(args, res, f"Yamalandı: {res['path']}\nYeni sha256: {res['sha256']}{warn}")
     return EXIT_OK
 
 
@@ -303,6 +308,8 @@ def cmd_session_writes(args) -> int:
             f"{s['session']} ({s['harness']}): {s['note_count']} not, {s['writes']} yazım — son={s['last_ts']}"
             for s in res["sessions"]
         ]
+        if res.get("unassigned_writes"):
+            lines.append(f"oturumsuz: {res['unassigned_writes']} yazım")
         _out(args, res, "\n".join(lines) or "(kayıtlı oturum yazımı yok)")
     else:
         lines = []
@@ -312,6 +319,8 @@ def cmd_session_writes(args) -> int:
             if n["modified_after"]:
                 flags.append(f"sonradan değişti ({', '.join(n['later_writers'])})")
             lines.append(f"- {n['doc_id']} [{n['undo_action']}] ({', '.join(flags)}) — {n['reason']}")
+        if res.get("out_of_scope_writes"):
+            lines.append(f"(kapsam dışı yazım: {res['out_of_scope_writes']})")
         _out(args, res, "\n".join(lines) or "(bu oturumda kayıtlı yazım yok)")
     return EXIT_OK
 
@@ -326,9 +335,10 @@ def cmd_session_undo(args) -> int:
         project=scope["project"], state_dir=sd,
     )
     sm = res["summary"]
+    oos = f", kapsam dışı={res['out_of_scope_writes']}" if res.get("out_of_scope_writes") else ""
     lines = [
         f"Geri alma önizlemesi (salt okuma, dosyaya dokunulmadı): oturum={res['session']} "
-        f"(aday={sm['candidates']}, atlanan={sm['skipped']}, zaten hedefte={sm['already_at_target']})"
+        f"(aday={sm['candidates']}, atlanan={sm['skipped']}, zaten hedefte={sm['already_at_target']}{oos})"
     ]
     for n in res["notes"]:
         b_info = f", yedek={n['backup_path']}" if n["backup_path"] else ""
