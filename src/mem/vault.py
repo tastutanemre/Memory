@@ -29,7 +29,7 @@ from .lock import (
     sha256_bytes,
 )
 from .search import search_vault
-from .turkish import fold_tr
+from .turkish import fold_tr, missing_query_terms
 
 __all__ = [
     "DecisionAdvisor",
@@ -50,6 +50,9 @@ __all__ = [
     "search_memory",
     "sync_index",
     "usage_health_summary",
+    "record_search_miss",
+    "list_search_misses",
+    "eval_search_misses",
     "slugify",
 ]
 
@@ -2240,3 +2243,260 @@ def usage_health_summary(
         "unhit_within_window": unhit_within_window,
         "unhit_decisions": unhit_decisions,
     }
+
+
+# ---------------------------------------------------------------- kacan arama kaydi ve degerlendirme
+
+
+def _miss_file_rel(slug: str | None) -> str:
+    return f"projects/{slug}/olcum/kacan-aramalar.jsonl" if slug else "olcum/kacan-aramalar.jsonl"
+
+
+def _read_jsonl_records(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    out: list[dict] = []
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("query") and rec.get("expected"):
+            out.append(rec)
+    return out
+
+
+def record_search_miss(
+    vault_root,
+    cwd_or_project,
+    query: str,
+    expected: str,
+    note: str = "",
+    state_dir=None,
+    actor: str = "mem",
+    reranker=None,
+) -> dict:
+    """Kacan bir aramayi beklenen not kimligiyle kasada olcum/kacan-aramalar.jsonl dosyasina kaydeder."""
+    if not (query or "").strip():
+        raise VaultError("query boş olamaz.")
+    if not (expected or "").strip():
+        raise VaultError("expected not yolu boş olamaz.")
+    root = Path(os.path.abspath(str(vault_root)))
+    if cwd_or_project and config.get_project(root, str(cwd_or_project)) is not None:
+        scope = resolve_scope(root, project=str(cwd_or_project))
+    else:
+        scope = resolve_scope(root, cwd=cwd_or_project)
+    if scope["status"] != "ok":
+        return scope
+    slug = scope["project"]
+
+    expected_id = _check_note_path(expected)
+    exp_full = Path(_fs_path(resolve_in_vault(root, expected_id)))
+    if not exp_full.is_file():
+        raise VaultError(f"Beklenen not bulunamadı: {expected_id}")
+    exp_text = exp_full.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    exp_meta, exp_body = parse_markdown(exp_text)
+    _assert_access(expected_id, exp_meta, slug)
+
+    ctx = _ctx(root, state_dir)
+    now = _now()
+    rel = _miss_file_rel(slug)
+    with _Session(ctx, actor) as sess:
+        vals, cats = _shield_all(sess, [query, note or ""])
+        q_clean = " ".join(vals[0].split())
+        n_clean = " ".join(vals[1].split())
+        if not q_clean:
+            raise VaultError("query boş olamaz.")
+
+        target_path = Path(_fs_path(resolve_in_vault(ctx.vault_root, rel)))
+        existing = _read_jsonl_records(target_path)
+        key_q = fold_tr(q_clean)
+        for rec in existing:
+            if fold_tr(str(rec.get("query", ""))) == key_q and str(rec.get("expected", "")) == expected_id:
+                return {
+                    "status": "duplicate",
+                    "path": rel,
+                    "record": rec,
+                    "synonym_candidates": missing_query_terms(q_clean, str(exp_meta.get("title") or "") + "\n" + exp_body),
+                    "dlp_categories": cats,
+                }
+
+        sess.sync()
+        syn_groups = config.load_synonyms(ctx.vault_root)
+        hits = search_vault(
+            sess.conn, q_clean, project=slug, limit=10,
+            reranker=_gate_external(ctx, reranker),
+            synonym_groups=syn_groups,
+        )
+        hit_ids = [r["doc_id"] for r in hits]
+        initial_rank = (hit_ids.index(expected_id) + 1) if expected_id in hit_ids else None
+        candidates = missing_query_terms(q_clean, str(exp_meta.get("title") or "") + "\n" + exp_body)
+
+        record = {
+            "ts": now.isoformat(timespec="seconds"),
+            "project": slug,
+            "query": q_clean,
+            "expected": expected_id,
+            "initial_rank": initial_rank,
+            "note": n_clean,
+            "actor": actor,
+        }
+        prev_bytes = target_path.read_bytes() if target_path.is_file() else b""
+        sep = b"\n" if prev_bytes and not prev_bytes.endswith(b"\n") else b""
+        atomic_write_bytes(
+            target_path,
+            prev_bytes + sep + (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"),
+        )
+        return {
+            "status": "recorded",
+            "path": rel,
+            "record": record,
+            "synonym_candidates": candidates,
+            "dlp_categories": cats,
+        }
+
+
+def list_search_misses(vault_root, project: str | None = None) -> list[dict]:
+    """Kasada kayitli kacan aramalari salt-okuma olarak listeler."""
+    root = Path(os.path.abspath(str(vault_root)))
+    paths: list[tuple[str | None, Path]] = []
+    if project:
+        paths.append((project, Path(_fs_path(resolve_in_vault(root, _miss_file_rel(project))))))
+    else:
+        paths.append((None, Path(_fs_path(resolve_in_vault(root, _miss_file_rel(None))))))
+        for p in config.load_projects(root):
+            slug = p["slug"]
+            paths.append((slug, Path(_fs_path(resolve_in_vault(root, _miss_file_rel(slug))))))
+    out: list[dict] = []
+    for fallback_proj, p in paths:
+        for rec in _read_jsonl_records(p):
+            item = dict(rec)
+            if "project" not in item:
+                item["project"] = fallback_proj
+            out.append(item)
+    return out
+
+
+def _load_holdout_cases(path: Path, project: str | None = None) -> list[dict]:
+    """Harici holdout/taban JSON soru setini (standart veya sorular[] bicimi) yukler."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    raw_cases: list[dict] = []
+    if isinstance(data, list):
+        raw_cases = [x for x in data if isinstance(x, dict)]
+    elif isinstance(data, dict):
+        if isinstance(data.get("cases"), list):
+            raw_cases = [x for x in data["cases"] if isinstance(x, dict)]
+        elif isinstance(data.get("sorular"), list):
+            for s in data["sorular"]:
+                if not isinstance(s, dict):
+                    continue
+                proj = s.get("proje") or s.get("project")
+                hedef = s.get("hedef") or s.get("expected")
+                for kind in ("yakin", "serbest"):
+                    if s.get(kind):
+                        raw_cases.append({"project": proj, "query": s[kind], "expected": hedef, "kind": kind})
+                if s.get("query") and not s.get("yakin") and not s.get("serbest"):
+                    raw_cases.append({"project": proj, "query": s["query"], "expected": hedef})
+    out: list[dict] = []
+    for c in raw_cases:
+        q = str(c.get("query") or "").strip()
+        exp = str(c.get("expected") or "").strip()
+        if not q or not exp:
+            continue
+        proj = c.get("project") or project
+        if project and proj != project:
+            continue
+        out.append({"project": proj, "query": q, "expected": _check_note_path(exp), "kind": c.get("kind")})
+    return out
+
+
+def eval_search_misses(
+    vault_root,
+    project: str | None = None,
+    holdout_path: str | Path | None = None,
+    limit: int = 10,
+    state_dir=None,
+    reranker=None,
+) -> dict:
+    """Kayitli kacan aramalari ve (verilmisse) ayri holdout soru setini olcer (doc_usage sayacini etkilemez)."""
+    ctx = _ctx(vault_root, state_dir)
+    cap = max(3, int(limit))
+    misses = list_search_misses(ctx.vault_root, project=project)
+    holdout_cases = _load_holdout_cases(Path(holdout_path), project=project) if holdout_path else None
+
+    conn = store.connect(ctx.state_dir)
+    try:
+        store.sync_vault(conn, ctx.vault_root)
+        syn_groups = config.load_synonyms(ctx.vault_root)
+        gate_reranker = _gate_external(ctx, reranker)
+
+        def _eval_one(proj: str | None, query: str, expected: str, initial_rank=None, kind=None) -> dict:
+            hits = search_vault(
+                conn, query, project=proj, limit=cap,
+                reranker=gate_reranker, synonym_groups=syn_groups,
+            )
+            ids = [r["doc_id"] for r in hits]
+            rank = (ids.index(expected) + 1) if expected in ids else None
+            hit3 = rank is not None and rank <= 3
+            candidates: list[str] = []
+            if not hit3:
+                try:
+                    full = Path(_fs_path(resolve_in_vault(ctx.vault_root, expected)))
+                    if full.is_file():
+                        em, eb = parse_markdown(full.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n"))
+                        _assert_access(expected, em, proj)
+                        candidates = missing_query_terms(query, str(em.get("title") or "") + "\n" + eb)
+                except (OSError, PathTraversalError, VaultError):
+                    pass
+            row = {
+                "project": proj,
+                "query": query,
+                "expected": expected,
+                "rank": rank,
+                "hit3": hit3,
+                "top3": ids[:3],
+                "synonym_candidates": candidates,
+            }
+            if initial_rank is not None or kind is None:
+                row["initial_rank"] = initial_rank
+            if kind is not None:
+                row["kind"] = kind
+            return row
+
+        miss_rows = [
+            _eval_one(m.get("project"), m["query"], m["expected"], initial_rank=m.get("initial_rank"))
+            for m in misses
+        ]
+        miss_hit3 = sum(1 for r in miss_rows if r["hit3"])
+        miss_summary = {
+            "total": len(miss_rows),
+            "hit3": miss_hit3,
+            "still_missed": len(miss_rows) - miss_hit3,
+            "out_of_limit": sum(1 for r in miss_rows if r["rank"] is None),
+            "rows": miss_rows,
+        }
+
+        holdout_summary = None
+        if holdout_cases is not None:
+            h_rows = [
+                _eval_one(c.get("project"), c["query"], c["expected"], kind=c.get("kind"))
+                for c in holdout_cases
+            ]
+            h_hit3 = sum(1 for r in h_rows if r["hit3"])
+            holdout_summary = {
+                "total": len(h_rows),
+                "hit3": h_hit3,
+                "out_of_limit": sum(1 for r in h_rows if r["rank"] is None),
+                "rows": h_rows,
+            }
+    finally:
+        conn.close()
+
+    return {"misses": miss_summary, "holdout": holdout_summary}

@@ -91,6 +91,12 @@ TOOLS = [
                              "refs": _STR_LIST, "session_id": _STR, "harness": _STR, **_SCOPE_PROPS},
                             ["summary"]),
     },
+    {
+        "name": "memory_search_miss",
+        "description": "Arama beklenen notu kaçırdığında (query, expected) çiftini ölçüm/eşanlamlı adayı için kasaya kaydeder.",
+        "inputSchema": _obj({"query": _STR, "expected": _STR, "note": _STR, **_SCOPE_PROPS},
+                            ["query", "expected"]),
+    },
 ]
 
 PROMPTS = {
@@ -233,7 +239,7 @@ class McpServer:
         vr = self.vault_root
         for key in ("context", "alternatives", "rationale", "reason", "task_hint", "session_id", "harness",
                     "threads_mode", "scope", "query", "path", "expected_sha256", "title", "decision",
-                    "rule", "summary"):
+                    "rule", "summary", "expected", "note"):
             if a.get(key) is not None and not isinstance(a[key], str):
                 raise ValueError(f"{key} string olmalı")
         for key in ("sources", "tags", "open_threads", "add_threads", "close_threads", "refs"):
@@ -307,6 +313,11 @@ class McpServer:
                 session_id=a.get("session_id"), harness=effective_harness, state_dir=sd,
                 close_threads=a.get("close_threads"), threads_mode=a.get("threads_mode"),
                 add_threads=a.get("add_threads")))
+        if name == "memory_search_miss":
+            target = slug if slug else str(vr)
+            return _text(vault.record_search_miss(
+                vr, target, _req(a, "query"), _req(a, "expected"),
+                note=a.get("note") or "", state_dir=sd, actor=actor, reranker=self.reranker))
         raise KeyError(name)
 
     # --- JSON-RPC

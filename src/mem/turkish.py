@@ -199,3 +199,29 @@ def query_fts_expression(query: str, synonym_groups: list[list[str]] | None = No
             seen.add(key)
             groups.append(f'"{phrase}"')
     return " OR ".join(groups)
+
+
+def missing_query_terms(query: str, doc_text: str) -> list[str]:
+    """Sorguda gecip hedef belgede (katlanmis veya kok olarak) hic bulunmayan anlamli terimleri dondurur."""
+    q_toks = [t for t in tokenize(query) if len(t) >= 2]
+    meaningful = [t for t in q_toks if fold_tr(t) not in _STOPWORDS]
+    if not meaningful:
+        return []
+    doc_keys: set[str] = set()
+    for t in tokenize(doc_text):
+        if len(t) < 2:
+            continue
+        ex, st = _terms(t)
+        doc_keys.add(ex)
+        if st:
+            doc_keys.add(st)
+    missing: list[str] = []
+    seen: set[str] = set()
+    for t in meaningful:
+        ex, st = _terms(t)
+        if ex in doc_keys or (st and st in doc_keys):
+            continue
+        if ex not in seen:
+            seen.add(ex)
+            missing.append(t)
+    return missing
