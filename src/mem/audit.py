@@ -31,7 +31,15 @@ _SOURCE_REF_BEFORE_RE = re.compile(
     r"(?i)(?:kaynak|referans|ref|bkz|from|after|based\s+on|since)\s*[:\-]?\s*$"
 )
 _SOURCE_REF_AFTER_RE = re.compile(
-    r"(?i)^(?:'?(?:den|dan|ten|tan|deki|daki|teki|taki)\b|\s+(?:sonrasi|sonra|uzerine|dayanan|kaynakli|dogan|referans|sonucunda)\b)"
+    r"(?i)^(?:'?(?:den|dan|ten|tan|deki|daki|teki|taki)\b|\s+(?:sonrasi|sonra|uzerine|dayanan|kaynakli|dogan|referans|sonucunda|baglaminda)\b)"
+)
+# Acik konuda kimlikle ayni yan-cumlede bekleme/is eylemi (Opus'un simetrik beyaz listesi)
+_OPEN_WAITING_RE = re.compile(
+    r"\b("
+    r"bekliyor|bekleniyor|inceleme|incelemede|birlestirme|birlestirilecek|"
+    r"onay|onayi|acik|kapatilacak|canliya|yayinlanacak|"
+    r"review|merge|pending|waiting|open|ci"
+    r")\b"
 )
 
 # Acik tamamlanma kaniti sozcukleri (fold_tr sonrasi ASCII kucuk harf)
@@ -112,27 +120,38 @@ def _parse_dt(raw: str | None, fallback_mtime: float = 0.0) -> datetime:
     return datetime.min
 
 
-def _extract_work_ids(text: str, exclude_source_refs: bool = False) -> set[str]:
+def _extract_work_ids(text: str, exclude_source_refs: bool = False, require_waiting_cue: bool = False) -> set[str]:
     """Metinden kesin is / PR / ticket / thread kimliklerini cikarir."""
     ids: set[str] = set()
     clean = _strip_code_spans(text or "")
 
-    def _is_source_ref(start: int, end: int) -> bool:
-        if not exclude_source_refs:
-            return False
-        before = fold_tr(clean[max(0, start - 28) : start])
-        after = fold_tr(clean[end : min(len(clean), end + 32)])
-        return bool(_SOURCE_REF_BEFORE_RE.search(before) or _SOURCE_REF_AFTER_RE.search(after))
+    def _allowed(start: int, end: int) -> bool:
+        if exclude_source_refs:
+            before = fold_tr(clean[max(0, start - 28) : start])
+            after = fold_tr(clean[end : min(len(clean), end + 32)])
+            if _SOURCE_REF_BEFORE_RE.search(before) or _SOURCE_REF_AFTER_RE.search(after):
+                return False
+        if require_waiting_cue:
+            # Kimligin gectigi yan-cumlede bekleme/is ifadesi olmali (yalniz kaynak anilan PR elenir)
+            left = max(clean.rfind(",", 0, start), clean.rfind(";", 0, start), clean.rfind("—", 0, start), clean.rfind("(", 0, start))
+            clause = clean[left + 1 :]
+            for sep in (",", ";", "—", ")"):
+                p = clause.find(sep, end - (left + 1))
+                if p != -1:
+                    clause = clause[:p]
+            if not _OPEN_WAITING_RE.search(fold_tr(clause)):
+                return False
+        return True
 
     for m in _PR_ID_RE.finditer(clean):
-        if not _is_source_ref(m.start(), m.end()):
+        if _allowed(m.start(), m.end()):
             ids.add(f"pr:{int(m.group(1))}")
     for m in _HASH_ISSUE_RE.finditer(clean):
-        if not _is_source_ref(m.start(), m.end()):
+        if _allowed(m.start(), m.end()):
             ids.add(f"pr:{int(m.group(1))}")
     for m in _TICKET_ID_RE.finditer(clean):
         tok = m.group(1).upper()
-        if not tok.startswith("PR-") and not _is_source_ref(m.start(), m.end()):
+        if not tok.startswith("PR-") and _allowed(m.start(), m.end()):
             ids.add(f"ticket:{tok.lower()}")
     for m in _THREAD_REF_RE.finditer(clean):
         ids.add(f"thread:{m.group(1).lower()}")
@@ -188,19 +207,19 @@ def _build_vault_file_index(root: Path) -> tuple[set[str], dict[str, list[str]]]
     return exact_lower, by_stem_lower
 
 
-def _link_target_exists(
+def _resolve_link_target(
     root: Path,
     src_doc_id: str,
     raw_target: str,
     is_wikilink: bool,
     exact_lower: set[str],
     by_stem_lower: dict[str, list[str]],
-) -> bool:
+) -> tuple[bool, str]:
+    """Baglantinin varligini ve kasaya gore cozumlenmis kanonik hedef yolunu dondurur."""
     t = raw_target.strip()
     if is_wikilink:
         t = t.split("|", 1)[0].strip()
     else:
-        # Markdown [text](target "title") -> opsiyonel title kismi ayrilir ve %XX acilir
         if " " in t and (t.endswith('"') or t.endswith("'")):
             t = t.split(" ", 1)[0].strip()
         if t.startswith("<") and t.endswith(">"):
@@ -208,16 +227,13 @@ def _link_target_exists(
         t = _percent_decode(t)
     t = t.split("#", 1)[0].strip()
     if not t:
-        return True  # ayni dosya ici #baslik baglantisi
+        return True, src_doc_id
     lower_t = t.lower()
     if lower_t.startswith(("http://", "https://", "mailto:", "file:", "obsidian:")):
-        return True
+        return True, t
     if "\\" in t:
         t = t.replace("\\", "/")
 
-    # Goreli cozumleme:
-    # - Standart Markdown goreli baglantilari YALNIZ kaynak dosyanin klasorune gore cozulur.
-    # - WikiLink'ler kaynak klasoru veya kasa kokunden cozulebilir.
     src_dir = posixpath.dirname(src_doc_id)
     candidates: list[str] = []
     if t.startswith("/"):
@@ -225,30 +241,43 @@ def _link_target_exists(
     elif not is_wikilink:
         candidates.append(posixpath.normpath(posixpath.join(src_dir, t)) if src_dir else posixpath.normpath(t))
     else:
-        if src_dir:
-            candidates.append(posixpath.normpath(posixpath.join(src_dir, t)))
-        candidates.append(posixpath.normpath(t))
+        if "/" in t:
+            candidates.append(posixpath.normpath(t))
+            if src_dir:
+                candidates.append(posixpath.normpath(posixpath.join(src_dir, t)))
+        else:
+            if src_dir:
+                candidates.append(posixpath.normpath(posixpath.join(src_dir, t)))
+            candidates.append(posixpath.normpath(t))
 
     for cand in candidates:
         if cand.startswith("..") or cand == "..":
             continue
         c_low = cand.lower()
         if c_low in exact_lower or (not c_low.endswith(".md") and (c_low + ".md") in exact_lower):
-            return True
-        # Markdown disi yerel dosya (ör. json, png) kasa icinde var mi?
+            return True, cand
         try:
             full = resolve_in_vault(root, cand)
             if os.path.exists(_fs_path(full)):
-                return True
+                return True, cand
         except (PathTraversalError, OSError):
             pass
 
-    # Obsidian kisa ad (yalniz "/" icermeyen WikiLink'ler icin)
     if is_wikilink and "/" not in t:
         stem = Path(t).stem.lower() if t.lower().endswith(".md") else t.lower()
         if stem in by_stem_lower:
-            return True
-    return False
+            return True, by_stem_lower[stem][0]
+
+    # Kirik baglanti icin kanonik hedef anahtari:
+    # - Markdown goreli yolu -> kaynak klasorune gore cozumlenmis yol
+    # - WikiLink -> alias/anchor ayrilmis kasa goreli hedef ('.md' uzantisi normalize)
+    if not is_wikilink:
+        canon = candidates[0] if candidates else t
+    else:
+        canon = posixpath.normpath(t.lstrip("/"))
+        if canon.lower().endswith(".md"):
+            canon = canon[:-3]
+    return False, canon
 
 
 def _in_audit_scope(doc_id: str, doc_project: str | None, scope_project: str | None) -> bool:
@@ -292,7 +321,10 @@ def _parse_open_threads(body: str, start_line: int = 1) -> list[dict]:
             "id": tid,
             "owner": owner,
             "text": text,
-            "work_ids": _extract_work_ids(text, exclude_source_refs=True) | ({f"thread:{tid}"} if tid else set()),
+            "work_ids": (
+                _extract_work_ids(text, exclude_source_refs=True, require_waiting_cue=True)
+                | ({f"thread:{tid}"} if tid else set())
+            ),
             "explicit_date": explicit_date,
             "explicit_date_only": explicit_date_only,
         })
@@ -374,13 +406,15 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
                     continue
             for wm in _WIKILINK_RE.finditer(line):
                 raw_target = wm.group(1).strip()
-                if not _link_target_exists(root, rel, raw_target, True, exact_lower, by_stem_lower):
+                ok, resolved = _resolve_link_target(root, rel, raw_target, True, exact_lower, by_stem_lower)
+                if not ok:
                     broken_links.append({
                         "classification": "kırık bağlantı",
                         "signal": "broken_link",
                         "doc_id": rel,
                         "line": line_no,
                         "target": raw_target,
+                        "resolved_target": resolved,
                         "link_type": "wikilink",
                         "project": doc_proj,
                     })
@@ -388,13 +422,15 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
             no_wiki = _WIKILINK_RE.sub("", line)
             for mm in _MDLINK_RE.finditer(no_wiki):
                 raw_target = mm.group(1).strip()
-                if not _link_target_exists(root, rel, raw_target, False, exact_lower, by_stem_lower):
+                ok, resolved = _resolve_link_target(root, rel, raw_target, False, exact_lower, by_stem_lower)
+                if not ok:
                     broken_links.append({
                         "classification": "kırık bağlantı",
                         "signal": "broken_link",
                         "doc_id": rel,
                         "line": line_no,
                         "target": raw_target,
+                        "resolved_target": resolved,
                         "link_type": "markdown",
                         "project": doc_proj,
                     })
@@ -525,7 +561,13 @@ def audit_memory(vault_root, project: str | None = None, state_dir=None) -> dict
 
     grouped: dict[str, list[dict]] = {}
     for b in broken_links:
-        grouped.setdefault(b["target"], []).append({"doc_id": b["doc_id"], "line": b["line"], "link_type": b["link_type"]})
+        key = b["resolved_target"]
+        grouped.setdefault(key, []).append({
+            "doc_id": b["doc_id"],
+            "line": b["line"],
+            "target": b["target"],
+            "link_type": b["link_type"],
+        })
     broken_link_groups = [
         {"target": tgt, "count": len(srcs), "sources": srcs}
         for tgt, srcs in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0]))

@@ -203,7 +203,7 @@ class MemoryAuditTests(IsolatedCase):
             "\n"
             "# audit-edge — Açık Konular\n"
             "\n"
-            "- [ ] 2026-11-30 10:00 PR #7201 kontrol edilecek\n"
+            "- [ ] 2026-11-30 10:00 PR #7201 inceleme bekliyor\n"
             "- [ ] 2026-11-30 10:00 PR #7203 birleştirme bekliyor\n"
             "- [ ] 2026-11-30 10:00 PR #7204 birleştirme bekliyor\n"
             "- [ ] 2026-11-30 10:00 PR #7205 inceleme bekliyor\n"
@@ -237,25 +237,35 @@ class MemoryAuditTests(IsolatedCase):
         self.assertEqual(set(unv_by_line.keys()), {10, 11, 13, 14})
 
         # (4) Code block in an active receipt ("PR #7524 birleştirildi"), date-only same-day thread,
-        # 16:00 open vs 09:00 same-day receipt, and PR mentioned only as source ("PR #7527'den doğan kural")
-        # must NOT produce false positives; duplicate broken targets are grouped in broken_link_groups.
+        # 16:00 open vs 09:00 same-day receipt, and PR mentioned only as source ("PR #7527'den doğan kural" /
+        # "Rehber hazırla (PR #7528)") must NOT produce false positives.
+        # Also verify broken_link_groups groups same wiki target with different aliases into 1 group,
+        # and separates same relative markdown text in 2 different folders into 2 distinct resolved targets.
         (v / "projects" / "audit-edge" / "ikinci-kirik.md").write_text(
-            "---\ntitle: İkinci Kırık\nkind: note\nproject: audit-edge\nstatus: active\n---\n\n[[yok-wiki]]\n",
+            "---\ntitle: İkinci Kırık\nkind: note\nproject: audit-edge\nstatus: active\n---\n\n"
+            "[[yok-wiki|Başka Görünen Ad]]\n[Alt eksik](eksik.md)\n",
+            encoding="utf-8",
+        )
+        (v / "projects" / "audit-edge" / "kararlar" / "ucuncu-kirik.md").write_text(
+            "---\ntitle: Üçüncü Kırık\nkind: decision\nproject: audit-edge\nstatus: active\n---\n\n"
+            "[Karar eksik](eksik.md)\n",
             encoding="utf-8",
         )
         t_path.write_text(
             t_path.read_text(encoding="utf-8")
-            + "- [ ] 2026-11-30 10:00 PR #7524 kod bloğu örneği testi\n"
-            + "- [ ] 2026-12-01 PR #7525 aynı gün kaynak kuralı\n"
-            + "- [ ] 2026-12-01 16:00 PR #7526 öğleden sonra açıldı\n"
-            + "- [ ] 2026-11-30 10:00 PR #7527'den doğan kuralı rehbere ekle\n",
+            + "- [ ] 2026-11-30 10:00 PR #7524 birleştirme bekliyor\n"
+            + "- [ ] 2026-12-01 PR #7525 birleştirme bekliyor\n"
+            + "- [ ] 2026-12-01 16:00 PR #7526 birleştirme bekliyor\n"
+            + "- [ ] 2026-11-30 10:00 PR #7527'den doğan kuralı rehbere ekle\n"
+            + "- [ ] 2026-11-30 10:00 Yeni kullanım rehberi hazırla (PR #7528)\n"
+            + "- [ ] 2026-11-30 10:00 PR #7529 kaynak alınarak yeni rehber hazırlanacak\n",
             encoding="utf-8",
         )
         (v / "receipts" / "2026-12").mkdir(parents=True, exist_ok=True)
         (v / "receipts" / "2026-12" / "kod-ve-ayni-gun.md").write_text(
             "---\ntitle: Kod ve Aynı Gün\nkind: receipt\nproject: audit-edge\nstatus: active\n"
             "created_at: '2026-12-01T09:00:00'\nupdated_at: '2026-12-01T09:00:00'\n---\n\n"
-            "# Makbuz\n\nPR #7525 birleştirildi. PR #7526 birleştirildi. PR #7527 birleştirildi.\n\n"
+            "# Makbuz\n\nPR #7525 birleştirildi. PR #7526 birleştirildi. PR #7527 birleştirildi. PR #7528 birleştirildi. PR #7529 birleştirildi.\n\n"
             "```text\nPR #7524 birleştirildi.\n```\n",
             encoding="utf-8",
         )
@@ -265,8 +275,14 @@ class MemoryAuditTests(IsolatedCase):
         self.assertNotIn("pr:7525", stale_ids)
         self.assertNotIn("pr:7526", stale_ids)
         self.assertNotIn("pr:7527", stale_ids)
-        yok_grp = [g for g in res2["broken_link_groups"] if g["target"] == "yok-wiki"][0]
-        self.assertEqual(yok_grp["count"], 2)
+        self.assertNotIn("pr:7528", stale_ids)
+        self.assertNotIn("pr:7529", stale_ids)
+        grp_map = {g["target"]: g["count"] for g in res2["broken_link_groups"]}
+        # Same wiki target with different alias grouped together (count=2)
+        self.assertEqual(grp_map["yok-wiki"], 2)
+        # Same relative markdown text "eksik.md" in 2 different folders -> 2 separate resolved groups (1 each)
+        self.assertEqual(grp_map["projects/audit-edge/eksik.md"], 1)
+        self.assertEqual(grp_map["projects/audit-edge/kararlar/eksik.md"], 1)
 
 
 if __name__ == "__main__":
