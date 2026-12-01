@@ -630,41 +630,53 @@ def cmd_doctor(args) -> int:
     if grules_body:
         v_mandatory.append("## Genel kurallar\n\n" + grules_body)
     vault_wide_len = len("\n\n".join(v_mandatory))
+    invalid_budgets: list[str] = []
     try:
         v_budget = config.resolve_bootstrap_budget(root, project=None, strict=True)
-        peak_len = vault_wide_len
-        peak_budget = v_budget
-        over: list[str] = []
-        if 4 * vault_wide_len >= 3 * v_budget:
-            over.append(f"genel ({vault_wide_len} kr{f', >{v_budget} bütçe aşımı' if vault_wide_len > v_budget else ''})")
-        for proj in projects:
-            slug = proj["slug"]
-            pname = proj.get("name", slug)
-            p_budget = config.resolve_bootstrap_budget(root, project=slug, strict=True)
-            filtered_global = vault._filter_global_rules(grules_body, root, slug)
-            prules = _read_doctor_rule(f"projects/{slug}/Kurallar.md")
-            mandatory = [f"# Hafıza bağlamı — {pname} ({slug})"]
-            if core_body:
-                mandatory.append("## Core\n\n" + core_body)
-            if filtered_global:
-                mandatory.append("## Genel kurallar\n\n" + filtered_global)
-            if prules is not None:
-                mandatory.append(f"## Proje kuralları ({slug})\n\n" + (prules or "(kural yok)"))
-            mlen = len("\n\n".join(mandatory))
-            lhs = mlen * peak_budget
-            rhs = peak_len * p_budget
-            if lhs > rhs or (lhs == rhs and mlen > peak_len):
-                peak_len, peak_budget = mlen, p_budget
-            if 4 * mlen >= 3 * p_budget:
-                over.append(f"{slug} ({mlen} kr{f', >{p_budget} bütçe aşımı' if mlen > p_budget else ''})")
-        peak_pct = round(peak_len * 100 / peak_budget)
-        if over:
-            add("WARN", "Bootstrap kural bütçesi",
-                f"en yüksek={peak_len} kr (%{peak_pct} / {peak_budget}); aşan kapsamlar: {', '.join(over)}")
-        else:
-            add("PASS", "Bootstrap kural bütçesi", f"en yüksek={peak_len} kr (%{peak_pct} / {peak_budget})")
     except ValueError as exc:
-        add("WARN", "Bootstrap kural bütçesi", f"geçersiz bütçe ayarı: {exc}")
+        invalid_budgets.append(f"genel ({exc})")
+        v_budget = config.DEFAULT_BOOTSTRAP_BUDGET
+    peak_len = vault_wide_len
+    peak_budget = v_budget
+    over: list[str] = []
+    if 4 * vault_wide_len >= 3 * v_budget:
+        over.append(f"genel ({vault_wide_len} kr{f', >{v_budget} bütçe aşımı' if vault_wide_len > v_budget else ''})")
+    for proj in projects:
+        slug = proj["slug"]
+        pname = proj.get("name", slug)
+        raw_p_budget = proj.get("bootstrap_budget_chars")
+        if raw_p_budget is not None:
+            try:
+                p_budget = config.validate_budget_chars(raw_p_budget)
+            except ValueError as exc:
+                invalid_budgets.append(f"{slug} ({exc})")
+                p_budget = v_budget
+        else:
+            p_budget = v_budget
+        filtered_global = vault._filter_global_rules(grules_body, root, slug)
+        prules = _read_doctor_rule(f"projects/{slug}/Kurallar.md")
+        mandatory = [f"# Hafıza bağlamı — {pname} ({slug})"]
+        if core_body:
+            mandatory.append("## Core\n\n" + core_body)
+        if filtered_global:
+            mandatory.append("## Genel kurallar\n\n" + filtered_global)
+        if prules is not None:
+            mandatory.append(f"## Proje kuralları ({slug})\n\n" + (prules or "(kural yok)"))
+        mlen = len("\n\n".join(mandatory))
+        lhs = mlen * peak_budget
+        rhs = peak_len * p_budget
+        if lhs > rhs or (lhs == rhs and mlen > peak_len):
+            peak_len, peak_budget = mlen, p_budget
+        if 4 * mlen >= 3 * p_budget:
+            over.append(f"{slug} ({mlen} kr{f', >{p_budget} bütçe aşımı' if mlen > p_budget else ''})")
+    if invalid_budgets:
+        add("WARN", "Bootstrap bütçe ayarı", f"geçersiz bütçe ayarı: {', '.join(invalid_budgets)}")
+    peak_pct = round(peak_len * 100 / peak_budget)
+    if over:
+        add("WARN", "Bootstrap kural bütçesi",
+            f"en yüksek={peak_len} kr (%{peak_pct} / {peak_budget}); aşan kapsamlar: {', '.join(over)}")
+    else:
+        add("PASS", "Bootstrap kural bütçesi", f"en yüksek={peak_len} kr (%{peak_pct} / {peak_budget})")
 
     try:
         health = vault.usage_health_summary(root, sdir)

@@ -117,15 +117,26 @@ class BudgetAndReadHitsTests(IsolatedCase):
         self.assertEqual(chk3["level"], "WARN")
         self.assertIn(">8000", chk3["detail"])
 
-        # Corrupt vault budget setting does not crash doctor; emits WARN
+        # Corrupt vault budget setting does not crash doctor or hide project overflow; emits separate WARN with scope
         meta_path = config.vault_meta_path(v)
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         meta["bootstrap_budget_chars"] = 50
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Also corrupt small-proj budget in projects.json; big-proj overflow (>8000) must STILL be reported
+        projs = config.load_projects(v)
+        for p in projs:
+            if p["slug"] == "small-proj":
+                p["bootstrap_budget_chars"] = 10
+        config.save_projects(v, projs)
         doc4 = self._cli_json("doctor", "--profile", "personal", "--json")
+        cfg_chk = [c for c in doc4["checks"] if c["name"] == "Bootstrap bütçe ayarı"][0]
+        self.assertEqual(cfg_chk["level"], "WARN")
+        self.assertIn("genel", cfg_chk["detail"])
+        self.assertIn("small-proj", cfg_chk["detail"])
         chk4 = [c for c in doc4["checks"] if c["name"] == "Bootstrap kural bütçesi"][0]
         self.assertEqual(chk4["level"], "WARN")
-        self.assertIn("geçersiz bütçe ayarı", chk4["detail"])
+        self.assertIn("big-proj", chk4["detail"])
+        self.assertIn(">8000", chk4["detail"])
 
     def test_doctor_exact_threshold_and_unrounded_peak_ratio(self):
         v, s = self.make_vault("personal")
