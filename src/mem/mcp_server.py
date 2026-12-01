@@ -52,8 +52,14 @@ TOOLS = [
     },
     {
         "name": "memory_read",
-        "description": "Bir notu okur; yanıt memory_patch için gereken sha256'yı içerir.",
-        "inputSchema": _obj({"path": _STR, **_SCOPE_PROPS}, ["path"]),
+        "description": "Bir notu okur (isteğe bağlı heading veya start_line/end_line ile kısmi okuma); yanıt memory_patch için gereken tam dosya sha256'sını içerir.",
+        "inputSchema": _obj({
+            "path": _STR,
+            "heading": {"type": "string", "description": "Arama sonucundaki heading_path (ör. 'A > B') ile yalnız o bölümü açar."},
+            "start_line": {"type": "integer", "minimum": 1, "description": "1-tabanlı başlangıç satırı (arşiv notlarında proje kapsamında reddedilir)."},
+            "end_line": {"type": "integer", "minimum": 1, "description": "1-tabanlı bitiş satırı (dahil)."},
+            **_SCOPE_PROPS,
+        }, ["path"]),
     },
     {
         "name": "memory_decide",
@@ -239,7 +245,7 @@ class McpServer:
         vr = self.vault_root
         for key in ("context", "alternatives", "rationale", "reason", "task_hint", "session_id", "harness",
                     "threads_mode", "scope", "query", "path", "expected_sha256", "title", "decision",
-                    "rule", "summary", "expected", "note"):
+                    "rule", "summary", "expected", "note", "heading"):
             if a.get(key) is not None and not isinstance(a[key], str):
                 raise ValueError(f"{key} string olmalı")
         for key in ("sources", "tags", "open_threads", "add_threads", "close_threads", "refs"):
@@ -284,7 +290,13 @@ class McpServer:
                                       reranker=self.reranker)
             return _text({"status": "ok", "count": len(res), "results": res})
         if name == "memory_read":
-            return _text(vault.read_note(vr, _req(a, "path"), project=slug, state_dir=sd))
+            for lkey in ("start_line", "end_line"):
+                if a.get(lkey) is not None and (isinstance(a[lkey], bool) or not isinstance(a[lkey], int)):
+                    raise ValueError(f"{lkey} tamsayı olmalı")
+            return _text(vault.read_note(
+                vr, _req(a, "path"), project=slug, state_dir=sd,
+                heading=a.get("heading"), start_line=a.get("start_line"), end_line=a.get("end_line"),
+            ))
         if name == "memory_decide":
             return _text(vault.record_decision(
                 vr, None if shared else slug, _req(a, "title"), _req(a, "decision"), context=a.get("context") or "",

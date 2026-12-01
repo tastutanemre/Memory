@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .frontmatter import parse_markdown
+from .frontmatter import parse_markdown, parse_markdown_with_offset
 from .turkish import index_tokens
 
 SCHEMA_USER_VERSION = 3
@@ -360,6 +360,100 @@ def doc_passages(doc_id: str, body: str, title: str, project: str | None) -> lis
     if doc_id.startswith("archive/"):
         return archive_passages(body, title)
     return [(h, t, project) for h, t in split_passages(body, title)]
+
+
+def _body_start_line(full_text: str) -> tuple[int, str]:
+    """Tam dosya metninden (govdenin 1-tabanli baslangic satiri, govde metni) dondurur (parse_markdown ile ortak)."""
+    _, body, start_line = parse_markdown_with_offset(full_text)
+    return start_line, body
+
+
+def _trim_blank_edges(lines: list[str], start_idx: int, end_idx: int) -> tuple[int, int, str] | None:
+    """Yalniz bastaki ve sondaki bos satirlari kirpar; icerik satirlarinin girintisini korur."""
+    s, e = start_idx, end_idx
+    while s <= e and not lines[s].strip():
+        s += 1
+    while e >= s and not lines[e].strip():
+        e -= 1
+    if s > e:
+        return None
+    return s, e, "\n".join(lines[s : e + 1])
+
+
+def _extract_heading_sections(lines: list[str], base_line: int, title: str, project: str | None) -> list[dict]:
+    """Baslik agacina gore bolumleri (alt basliklar dahil) 1-tabanli satir araligiyla cikarir."""
+    headings: list[tuple[int, str, int]] = []  # (level, heading_path, idx)
+    stack: list[tuple[int, str]] = []
+    in_fence = False
+    for idx, ln in enumerate(lines):
+        if _FENCE_RE.match(ln):
+            in_fence = not in_fence
+            continue
+        m = None if in_fence else _HEADING_RE.match(ln)
+        if m:
+            level = len(m.group(1))
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, m.group(2).strip()))
+            headings.append((level, " > ".join(h for _, h in stack), idx))
+
+    out: list[dict] = []
+    n = len(lines)
+    first_h = headings[0][2] if headings else n
+    if first_h > 0 and title:
+        trimmed = _trim_blank_edges(lines, 0, first_h - 1)
+        if trimmed is not None:
+            ps, pe, ptext = trimmed
+            out.append({
+                "heading": title,
+                "start_line": base_line + ps,
+                "end_line": base_line + pe,
+                "text": ptext,
+                "project": project,
+            })
+    for pos, (level, hpath, start_idx) in enumerate(headings):
+        end_idx = n - 1
+        for next_level, _nh, next_idx in headings[pos + 1 :]:
+            if next_level <= level:
+                end_idx = next_idx - 1
+                break
+        trimmed = _trim_blank_edges(lines, start_idx, end_idx)
+        if trimmed is not None:
+            ss, se, stext = trimmed
+            out.append({
+                "heading": hpath,
+                "start_line": base_line + ss,
+                "end_line": base_line + se,
+                "text": stext,
+                "project": project,
+            })
+    return out
+
+
+def extract_sections(full_text: str, is_archive: bool = False, title: str = "") -> list[dict]:
+    """Belgeyi (veya arsiv dosyasini) bolumlerine ayirir; arsivde proje isaretlerine uyar."""
+    base_line, body = _body_start_line(full_text)
+    lines = body.split("\n")
+    if not is_archive:
+        return _extract_heading_sections(lines, base_line, title, None)
+
+    segments: list[tuple[str | None, int, list[str]]] = [(None, base_line, [])]
+    in_fence = False
+    for idx, ln in enumerate(lines):
+        if _FENCE_RE.match(ln):
+            in_fence = not in_fence
+        m = None if in_fence else _ARCHIVE_MARK_RE.match(ln)
+        if m:
+            segments.append((_marker_project(m.group(1), m.group(2)), base_line + idx + 1, []))
+            continue
+        segments[-1][2].append(ln)
+
+    out: list[dict] = []
+    for proj, seg_base, seg_lines in segments:
+        if not "\n".join(seg_lines).strip():
+            continue
+        out.extend(_extract_heading_sections(seg_lines, seg_base, title, proj))
+    return out
 
 
 # ---------------------------------------------------------------- baglantilar

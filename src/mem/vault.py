@@ -678,18 +678,151 @@ def _assert_access(doc_id: str, meta: dict, project: str | None) -> None:
         raise VaultError(f"Bu not başka bir projeye ait ({owner}); erişim reddedildi.")
 
 
-def read_note(vault_root, path: str, project: str | None = None, state_dir=None) -> dict:
-    """Not okur; `project` verilmisse baska projenin notunu reddeder."""
+def _match_sections(sections: list[dict], heading: str) -> list[dict]:
+    """heading_path eslesmesi: ham tam eslesme -> bosluk normal -> Turkce katlanmis -> tekil yaprak."""
+    raw_q = heading.strip()
+    if not raw_q:
+        return []
+    exact_raw = [s for s in sections if s["heading"] == raw_q]
+    if exact_raw:
+        return exact_raw
+    norm_q = " ".join(raw_q.split())
+    exact_norm = [s for s in sections if " ".join(s["heading"].split()) == norm_q]
+    if exact_norm:
+        return exact_norm
+    fq = fold_tr(norm_q)
+    folded = [s for s in sections if fold_tr(" ".join(s["heading"].split())) == fq]
+    if folded:
+        return folded
+    leaf_hits = [s for s in sections if fold_tr(" ".join(s["heading"].split(" > ")[-1].split())) == fq]
+    unique_paths = {" ".join(s["heading"].split()) for s in leaf_hits}
+    if len(unique_paths) == 1:
+        return leaf_hits
+    return []
+
+
+def _format_section_result(
+    doc_id: str,
+    full_sha: str,
+    meta: dict,
+    matched: list[dict],
+    include_frontmatter: bool = True,
+) -> dict:
+    ranges = [[s["start_line"], s["end_line"]] for s in matched]
+    out: dict = {
+        "path": doc_id,
+        "sha256": full_sha,
+        "partial": True,
+        "heading": matched[0]["heading"],
+        "ranges": ranges,
+        "section": "\n\n".join(s["text"] for s in matched if s["text"]),
+    }
+    if include_frontmatter:
+        out["frontmatter"] = meta
+    if len(matched) == 1:
+        out["start_line"] = matched[0]["start_line"]
+        out["end_line"] = matched[0]["end_line"]
+    else:
+        out["sections"] = [
+            {"start_line": s["start_line"], "end_line": s["end_line"], "text": s["text"]}
+            for s in matched
+        ]
+    return out
+
+
+def read_note(
+    vault_root,
+    path: str,
+    project: str | None = None,
+    state_dir=None,
+    heading: str | None = None,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> dict:
+    """Not okur; heading (heading_path) veya satir araligi ile kismi okuma destekler.
+
+    Proje kapsaminda arsiv notu yalniz heading ile ve yalniz o projeye ait bolumler icin okunabilir;
+    tam okuma ve satir araligi reddedilir. Kismi okumada tam dosyanin sha256'si doner, tam content/body donmez.
+    """
+    has_heading = heading is not None and bool(str(heading).strip())
+    has_lines = start_line is not None or end_line is not None
+    if has_heading and has_lines:
+        raise VaultError("heading ile satır aralığı birlikte verilemez.")
+    if start_line is not None and (isinstance(start_line, bool) or int(start_line) < 1):
+        raise VaultError("start_line >= 1 tamsayı olmalı.")
+    if end_line is not None and (isinstance(end_line, bool) or int(end_line) < 1):
+        raise VaultError("end_line >= 1 tamsayı olmalı.")
+    if start_line is not None and end_line is not None and int(end_line) < int(start_line):
+        raise VaultError("end_line, start_line değerinden küçük olamaz.")
+
     root = Path(os.path.abspath(str(vault_root)))
     doc_id = _check_note_path(path)
     full = Path(_fs_path(resolve_in_vault(root, doc_id)))
     if not full.is_file():
         raise VaultError(f"Not bulunamadı: {doc_id}")
     raw = full.read_bytes()
+    full_sha = sha256_bytes(raw)
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
     meta, body = parse_markdown(text)
+    first_h1 = next((ln.lstrip("#").strip() for ln in body.splitlines() if ln.startswith("# ")), "")
+    title = str(meta.get("title") or first_h1 or full.stem)
+    is_archive = doc_id.startswith("archive/")
+
+    if is_archive and project:
+        if not has_heading:
+            raise VaultError(
+                "Proje kapsamında arşiv notu yalnız heading (bölüm) ile okunabilir; "
+                "tam okuma ve satır aralığı reddedilir."
+            )
+        all_secs = store.extract_sections(text, is_archive=True, title=title)
+        allowed = [s for s in all_secs if s["project"] == project]
+        matched = _match_sections(allowed, str(heading))
+        if not matched:
+            avail = list(dict.fromkeys(s["heading"] for s in allowed))
+            hint = (", erişilebilir başlıklar: " + ", ".join(avail[:12])) if avail else " (bu projeye ait bölüm yok)"
+            raise VaultError(f"Arşiv bölümü bulunamadı veya erişim yok: {heading!r}{hint}")
+        return _format_section_result(doc_id, full_sha, meta, matched, include_frontmatter=False)
+
     _assert_access(doc_id, meta, project)
-    return {"path": doc_id, "sha256": sha256_bytes(raw), "frontmatter": meta, "body": body, "content": text}
+    if not has_heading and not has_lines:
+        return {"path": doc_id, "sha256": full_sha, "frontmatter": meta, "body": body, "content": text}
+
+    if has_heading:
+        all_secs = store.extract_sections(text, is_archive=is_archive, title=title)
+        matched = _match_sections(all_secs, str(heading))
+        if (
+            not matched
+            and not is_archive
+            and len(all_secs) == 1
+            and title
+            and fold_tr(" ".join(str(heading).split())) == fold_tr(" ".join(title.split()))
+        ):
+            matched = all_secs
+        if not matched:
+            avail = list(dict.fromkeys(s["heading"] for s in all_secs))
+            hint = (", mevcut başlıklar: " + ", ".join(avail[:12])) if avail else ""
+            raise VaultError(f"Bölüm bulunamadı: {heading!r}{hint}")
+        return _format_section_result(doc_id, full_sha, meta, matched)
+
+    all_lines = text.splitlines()
+    total = len(all_lines)
+    if total == 0:
+        raise VaultError("Dosya boş; satır aralığı okunamaz.")
+    s_ln = int(start_line) if start_line is not None else 1
+    e_ln = min(total, int(end_line)) if end_line is not None else total
+    if s_ln > total:
+        raise VaultError(f"start_line ({s_ln}) dosya satır sayısını ({total}) aşıyor.")
+    return {
+        "path": doc_id,
+        "sha256": full_sha,
+        "frontmatter": meta,
+        "partial": True,
+        "start_line": s_ln,
+        "end_line": e_ln,
+        "ranges": [[s_ln, e_ln]],
+        "total_lines": total,
+        "section": "\n".join(all_lines[s_ln - 1 : e_ln]),
+    }
 
 
 # ---------------------------------------------------------------- bootstrap

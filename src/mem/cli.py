@@ -152,8 +152,19 @@ def cmd_read(args) -> int:
     scope = _scope_or_exit(args, root)
     if scope["status"] != "ok":
         return _unregistered(args, scope)
-    res = vault.read_note(root, args.path, project=scope["project"])
-    _out(args, res, f"sha256: {res['sha256']}\n\n{res['content']}")
+    res = vault.read_note(
+        root, args.path, project=scope["project"],
+        heading=args.heading, start_line=args.start_line, end_line=args.end_line,
+    )
+    if res.get("partial"):
+        ranges = res.get("ranges") or [[res["start_line"], res["end_line"]]]
+        rng_str = ", ".join(f"{a}-{b}" for a, b in ranges)
+        hdr = f"sha256: {res['sha256']} (satır {rng_str})"
+        if res.get("heading"):
+            hdr += f" · {res['heading']}"
+        _out(args, res, f"{hdr}\n\n{res['section']}")
+    else:
+        _out(args, res, f"sha256: {res['sha256']}\n\n{res['content']}")
     return EXIT_OK
 
 
@@ -778,8 +789,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--include-archived", action="store_true")
     s.set_defaults(func=cmd_search)
 
-    s = sub.add_parser("read", parents=[common, scoped], help="not oku")
+    s = sub.add_parser("read", parents=[common, scoped], help="not oku (isteğe bağlı bölüm veya satır aralığı)")
     s.add_argument("path")
+    s.add_argument("--heading", help="yalnız belirtilen başlık yolunu (heading_path) oku")
+    s.add_argument("--start-line", type=int, help="1-tabanlı başlangıç satırı")
+    s.add_argument("--end-line", type=int, help="1-tabanlı bitiş satırı (dahil)")
     s.set_defaults(func=cmd_read)
 
     s = sub.add_parser("bootstrap", parents=[common, scoped, advisor_opt], help="oturum bağlamı")

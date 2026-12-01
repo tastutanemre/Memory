@@ -195,13 +195,13 @@ def _parse_block(lines: list[str]) -> dict:
     return meta
 
 
-def parse_markdown(text: str) -> tuple[dict, str]:
-    """(frontmatter_dict, govde). Frontmatter yoksa ({}, text)."""
+def parse_markdown_with_offset(text: str) -> tuple[dict, str, int]:
+    """(frontmatter_dict, govde, govde_baslangic_satiri_1_tabanli). Frontmatter yoksa ({}, text, 1)."""
     if text.startswith("\ufeff"):
         text = text[1:]
     text = text.replace("\r\n", "\n")
     if not (text.startswith("---\n") or text == "---"):
-        return {}, text
+        return {}, text, 1
     lines = text.split("\n")
     end = None
     for idx in range(1, len(lines)):
@@ -209,21 +209,29 @@ def parse_markdown(text: str) -> tuple[dict, str]:
             end = idx
             break
     if end is None:
-        return {}, text
+        return {}, text, 1
     block_lines = lines[1:end]
     block = "\n".join(block_lines)
+    body_start_line = end + 2
     body = "\n".join(lines[end + 1 :])
     if body.startswith("\n"):
         body = body[1:]
+        body_start_line += 1
     stripped = block.strip()
     if stripped.startswith("{"):
         try:
             meta = json.loads(stripped)
             if isinstance(meta, dict):
-                return meta, body
+                return meta, body, body_start_line
         except ValueError:
             pass
-    return _parse_block(block_lines), body
+    return _parse_block(block_lines), body, body_start_line
+
+
+def parse_markdown(text: str) -> tuple[dict, str]:
+    """(frontmatter_dict, govde). Frontmatter yoksa ({}, text)."""
+    meta, body, _ = parse_markdown_with_offset(text)
+    return meta, body
 
 
 # ---------------------------------------------------------------- yazma

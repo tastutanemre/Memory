@@ -99,7 +99,7 @@ def search_vault(
         params.extend(kinds)
     sql = (
         "SELECT p.doc_id, p.heading_path, p.body, bm25(passages_fts, 8.0, 4.0, 2.0, 1.5) AS rank, "
-        "d.title, d.kind, COALESCE(p.project, d.project) AS project, d.status, d.trust, d.updated_at "
+        "d.title, d.kind, COALESCE(p.project, d.project) AS project, d.status, d.trust, d.updated_at, d.sha256 "
         "FROM passages_fts JOIN passages p ON p.passage_id = passages_fts.rowid "
         "JOIN documents d ON d.doc_id = p.doc_id "
         "WHERE " + " AND ".join(where) + " ORDER BY rank LIMIT ?"
@@ -130,6 +130,7 @@ def search_vault(
             "snippet": _excerpt(r["body"], query, synonym_groups=synonym_groups),
             "score": score,
             "updated_at": r["updated_at"] or "",
+            "sha256": r["sha256"] or "",
         }
     results = sorted(best.values(), key=lambda x: x["updated_at"], reverse=True)
     results.sort(key=lambda x: -x["score"])
@@ -178,7 +179,7 @@ def _recovery_candidates(conn, scope_where: list[str], scope_params: list, best:
                          query: str) -> list[dict]:
     """FTS'te eslesmeyen ama kapsam filtrelerinden gecen en guncel belgeleri (ilk pasajla) dondurur."""
     sql = (
-        "SELECT d.doc_id, d.title, d.kind, d.project, d.status, d.trust, d.updated_at, "
+        "SELECT d.doc_id, d.title, d.kind, d.project, d.status, d.trust, d.updated_at, d.sha256, "
         "p.heading_path, p.body FROM documents d "
         "JOIN passages p ON p.doc_id = d.doc_id "
         "AND p.ord = (SELECT MIN(p2.ord) FROM passages p2 WHERE p2.doc_id = d.doc_id) "
@@ -201,6 +202,7 @@ def _recovery_candidates(conn, scope_where: list[str], scope_params: list, best:
             "snippet": _excerpt(r["body"], query),
             "score": RECOVERY_SCORE,
             "updated_at": r["updated_at"] or "",
+            "sha256": r["sha256"] or "",
             "lexical_hit": False,
         })
         if len(out) >= RECOVERY_POOL:
