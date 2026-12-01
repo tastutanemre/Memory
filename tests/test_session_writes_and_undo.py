@@ -205,6 +205,47 @@ class SessionWritesAndUndoTests(IsolatedCase):
         self.assertEqual(len(raw_lines), 2)
         self.assertEqual([json.loads(ln)["session"] for ln in raw_lines], ["claude-taze", "claude-yeni"])
 
+    def test_long_session_id_prefix_collision_and_receipt_patch_project(self):
+        v, s = self.make_vault("personal")
+        repo_a = self.make_repo("long-a")
+        repo_b = self.make_repo("long-b")
+        vault.register_project(v, "long-a", [str(repo_a)], state_dir=s)
+        vault.register_project(v, "long-b", [str(repo_b)], state_dir=s)
+
+        # (1) Two sessions on the same harness sharing first 24+ chars MUST remain distinct in writelog
+        d = vault.record_decision(v, "long-a", "Vardiya Notu", "Başlangıç durumu", state_dir=s)["path"]
+        sid_morning = "2026-12-01-ortak-uzun-oturum-sabah"
+        sid_evening = "2026-12-01-ortak-uzun-oturum-aksam"
+        sha0 = lock.sha256_bytes((v / d).read_bytes())
+        sha1 = vault.patch_note(
+            v, d, sha0, [{"old": "Başlangıç durumu", "new": "Sabah güncellemesi"}],
+            project="long-a", state_dir=s, actor="claude", session_id=sid_morning, harness="claude",
+        )["sha256"]
+        vault.patch_note(
+            v, d, sha1, [{"old": "Sabah güncellemesi", "new": "Akşam güncellemesi"}],
+            project="long-a", state_dir=s, actor="claude", session_id=sid_evening, harness="claude",
+        )
+
+        morning_plan = vault.session_undo_preview(v, sid_morning, harness="claude", project="long-a", state_dir=s)
+        m_note = [n for n in morning_plan["notes"] if n["doc_id"] == d][0]
+        self.assertEqual(m_note["undo_action"], "skip")
+        self.assertEqual(m_note["reason_code"], "modified_by_other_session")
+        self.assertTrue(m_note["modified_after"])
+        self.assertIn(f"claude-{sid_evening}", m_note["later_writers"])
+
+        # (2) Patching a project's own receipt records project metadata -> visible in own project, hidden in neighbor
+        fin = vault.finish_session(v, "long-a", "İlk makbuz özeti", session_id="rec-orig", harness="claude", state_dir=s)
+        rec_id = fin["receipt"]
+        rec_sha = lock.sha256_bytes((v / rec_id).read_bytes())
+        vault.patch_note(
+            v, rec_id, rec_sha, [{"old": "İlk makbuz özeti", "new": "Düzeltilmiş makbuz özeti"}],
+            project="long-a", state_dir=s, actor="claude", session_id="rec-patch-sess", harness="claude",
+        )
+        own_w = vault.session_writes(v, session_id="rec-patch-sess", harness="claude", project="long-a", state_dir=s)
+        self.assertEqual([n["doc_id"] for n in own_w["notes"]], [rec_id])
+        neighbor_w = vault.session_writes(v, session_id="rec-patch-sess", harness="claude", project="long-b", state_dir=s)
+        self.assertEqual(neighbor_w["notes"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

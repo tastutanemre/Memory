@@ -137,16 +137,17 @@ def _backup_dir_for_doc(state_dir: Path, doc_id: str) -> Path:
 
 
 def _normalize_session_tag(session_id: str | None, harness: str) -> str | None:
+    """Yazim gunlugu icin tam oturum kimligi (24 kr kirpmasi yok; ortak onekli uzun oturumlar ayrilir)."""
     if not session_id or not str(session_id).strip():
         return None
     h = slugify(harness or "mcp", 20)
-    sid_full = slugify(str(session_id), len(str(session_id)) + 16)
+    raw = str(session_id).strip()
+    sid_full = slugify(raw, max(len(raw) + 16, 128))
     while sid_full.startswith(f"{h}-"):
         sid_full = sid_full[len(h) + 1 :]
     if not sid_full or sid_full == h:
         return h
-    norm_sid = sid_full[:24].rstrip("-")
-    return f"{h}-{norm_sid}"
+    return f"{h}-{sid_full}"
 
 
 class _Session:
@@ -282,12 +283,13 @@ class _Session:
         sha = atomic_write_text(full, text, backup_dir=backup)
         self.mark_dirty(doc_id)
         self.record_event(action, doc_id, sha, detail)
+        w_meta = parse_markdown(text)[0] if text.startswith("---") else {}
         wrec = {
             "ts": _iso(_now()),
             "session": self.session_tag,
             "harness": self.harness,
             "actor": self.actor,
-            "project": _doc_project(doc_id, {}) or self.project,
+            "project": _doc_project(doc_id, w_meta) or self.project,
             "action": action,
             "doc_id": doc_id,
             "before_sha256": before_sha,
@@ -1730,7 +1732,7 @@ def record_decision(vault_root, project: str | None, title: str, decision: str, 
     now = _now()
     use_advisor = not force and advisor is not None and config.can_use_advisor(ctx.profile, ctx.dlp_mode)
     advisor_payload: tuple[dict, list[dict]] | None = None
-    with _Session(ctx, actor, session_id=session_id, harness=harness) as sess:
+    with _Session(ctx, actor, session_id=session_id, harness=harness, project=slug) as sess:
         values, cats = _shield_all(sess, raw_inputs)
         title_c, decision_c, context_c, alternatives_c, rationale_c = [v.strip() for v in values[:5]]
         sources_c = values[5 : 5 + n_src]
@@ -1884,12 +1886,14 @@ def add_rule(vault_root, scope: str, rule_text: str = "", reason: str = "", stat
     ctx = _ctx(vault_root, state_dir)
     if scope in (None, "", "global", VAULT_SCOPE):
         doc_id = "Kurallar.md"
+        rule_proj = None
     else:
         if config.get_project(ctx.vault_root, scope) is None:
             raise VaultError(f"Bilinmeyen proje: {scope!r}")
         doc_id = f"projects/{scope}/Kurallar.md"
+        rule_proj = scope
     now = _now()
-    with _Session(ctx, actor, session_id=session_id, harness=harness) as sess:
+    with _Session(ctx, actor, session_id=session_id, harness=harness, project=rule_proj) as sess:
         if is_remove:
             (rq, rsn), cats = _shield_all(sess, [remove_query, reason])
             rsn = " ".join(rsn.split())
@@ -1958,7 +1962,7 @@ def patch_note(vault_root, path: str, expected_sha256: str, edits: list[dict], s
         raise VaultError("edits boş olamaz.")
     ctx = _ctx(vault_root, state_dir)
     doc_id = _check_note_path(path)
-    with _Session(ctx, actor, session_id=session_id, harness=harness) as sess:
+    with _Session(ctx, actor, session_id=session_id, harness=harness, project=project) as sess:
         full = sess.path(doc_id)
         if not full.is_file():
             raise VaultError(f"Not bulunamadı: {doc_id}")
@@ -2377,7 +2381,7 @@ def finish_session(vault_root, cwd_or_project, summary: str, open_threads: list[
             tag = None
         event_hash = sha256_bytes(key.encode("utf-8"))
         tag = tag or f"{harness}-{event_hash[:8]}"
-        sess.session_tag = tag
+        sess.session_tag = _normalize_session_tag(session_id, harness) or tag
 
         # Tum yazmalardan ONCE acik konu guncellemesini ve close_threads secicilerini dogrula.
         thread_plan = None
