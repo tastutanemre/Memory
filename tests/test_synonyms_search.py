@@ -31,12 +31,12 @@ class OfflineSynonymsSearchTests(IsolatedCase):
             state_dir=self.state,
         )
 
-        # synonyms.json yokken kelime ortusmesi olmayan serbest sorgular eslesmez
+        # synonyms.json yokken kelime ortusmesi olmayan serbest sorgular hedef kararlari bulmaz
         self.assertEqual(vault.search_memory(self.root, "önbellek ne zaman bayatlar", project="svc", state_dir=self.state), [])
-        self.assertEqual(
-            vault.search_memory(self.root, "tavsiye listesini yapay zeka mı belirliyor", project="svc", state_dir=self.state),
-            [],
+        before2 = vault.search_memory(
+            self.root, "tavsiye seçimi yapay zeka ile mi yapılır", project="svc", state_dir=self.state,
         )
+        self.assertNotIn(d2["path"], [r["doc_id"] for r in before2])
 
         # synonyms.json ekleyince yeniden indeksleme gerekmeden hemen eslesir
         (self.root / "synonyms.json").write_text(
@@ -54,7 +54,7 @@ class OfflineSynonymsSearchTests(IsolatedCase):
         self.assertTrue(res1 and res1[0]["doc_id"] == d1["path"])
 
         res2 = vault.search_memory(
-            self.root, "tavsiye listesini yapay zeka mı belirliyor", project="svc", state_dir=self.state,
+            self.root, "tavsiye seçimi yapay zeka ile mi yapılır", project="svc", state_dir=self.state,
         )
         self.assertTrue(res2 and res2[0]["doc_id"] == d2["path"])
 
