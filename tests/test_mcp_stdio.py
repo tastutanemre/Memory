@@ -92,7 +92,7 @@ class McpStdioLifecycleTests(IsolatedCase):
             tools = c.send("tools/list")["result"]["tools"]
             self.assertEqual({t["name"] for t in tools}, {
                 "memory_bootstrap", "memory_search", "memory_read", "memory_decide", "memory_rule",
-                "memory_patch", "memory_finish"})
+                "memory_patch", "memory_finish", "memory_search_miss"})
             for t in tools:
                 self.assertEqual(t["inputSchema"]["type"], "object")
             prompts = c.send("prompts/list")["result"]["prompts"]

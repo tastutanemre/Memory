@@ -157,6 +157,63 @@ def cmd_read(args) -> int:
     return EXIT_OK
 
 
+def cmd_miss(args) -> int:
+    root, sd = _vault_ctx(args)
+    scope = _scope_or_exit(args, root)
+    if scope["status"] != "ok":
+        return _unregistered(args, scope)
+    if args.list:
+        items = vault.list_search_misses(root, project=scope["project"])
+        text = "\n".join(
+            f"- [{m.get('project') or 'genel'}] {m['query']} -> {m['expected']} "
+            f"(ilk_sira={m.get('initial_rank') or '-'})"
+            for m in items
+        ) or "(kayıtlı kaçan arama yok)"
+        _out(args, items, text)
+        return EXIT_OK
+    if not args.query or not args.expected:
+        raise ValueError("--query ve --expected zorunludur (veya --list kullanın).")
+    reranker, _advisor = _advisor_hooks(args, root, sd)
+    target = scope["project"] or str(root)
+    res = vault.record_search_miss(
+        root, target, args.query, args.expected,
+        note=args.note or "", state_dir=sd, actor="cli", reranker=reranker,
+    )
+    cand = res.get("synonym_candidates") or []
+    rec = res["record"]
+    msg = (
+        f"Durum: {res['status']} ({res['path']})\n"
+        f"Sorgu: {rec['query']} -> {rec['expected']} (ilk_sira={rec.get('initial_rank') or '-'})"
+        + (f"\nEşanlamlı aday terimleri: {', '.join(cand)}" if cand else "")
+    )
+    _out(args, res, msg)
+    return EXIT_OK
+
+
+def cmd_eval(args) -> int:
+    root, sd = _vault_ctx(args)
+    reranker, _advisor = _advisor_hooks(args, root, sd)
+    res = vault.eval_search_misses(
+        root, project=args.project, holdout_path=args.holdout,
+        limit=args.limit, state_dir=sd, reranker=reranker,
+    )
+    m = res["misses"]
+    lines = [
+        f"Kayıtlı kaçanlar: ilk-3={m['hit3']}/{m['total']} (hâlâ kaçan={m['still_missed']}, ilk {args.limit} dışı={m['out_of_limit']})"
+    ]
+    for r in m["rows"]:
+        cand = f" | aday: {', '.join(r['synonym_candidates'])}" if r["synonym_candidates"] else ""
+        lines.append(f"  {str(r['rank'] or '-'):>3}  [{r['project'] or 'genel'}] {r['query']} -> {r['expected']}{cand}")
+    h = res["holdout"]
+    if h is not None:
+        lines.append(f"\nHoldout seti: ilk-3={h['hit3']}/{h['total']} (ilk {args.limit} dışı={h['out_of_limit']})")
+        for r in h["rows"]:
+            tag = f" ({r['kind']})" if r.get("kind") else ""
+            lines.append(f"  {str(r['rank'] or '-'):>3}  [{r['project'] or 'genel'}]{tag} {r['query']}")
+    _out(args, res, "\n".join(lines))
+    return EXIT_OK
+
+
 def cmd_bootstrap(args) -> int:
     root, sd = _vault_ctx(args)
     scope = _scope_or_exit(args, root)
@@ -631,6 +688,14 @@ def cmd_doctor(args) -> int:
             add("PASS", "Eşanlamlılar (synonyms.json)", f"{len(groups)} grup")
         except (OSError, ValueError) as exc:
             add("WARN", "Eşanlamlılar (synonyms.json)", f"okunamadı: {exc}")
+    try:
+        misses = vault.list_search_misses(root)
+        if misses:
+            ev = vault.eval_search_misses(root, state_dir=sdir)["misses"]
+            add("PASS", "Kaçan aramalar",
+                f"kayıtlı={ev['total']}, hâlâ ilk 3 dışı={ev['still_missed']} (detay: 'mem eval')")
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        add("WARN", "Kaçan aramalar", str(exc))
     return _doctor_report(args, checks)
 
 
@@ -749,6 +814,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--project", help="yalnız belirtilen proje slug'ı için sıkıştır")
     s.add_argument("--dry-run", action="store_true", help="değişiklik yazmadan önizle")
     s.set_defaults(func=cmd_compact)
+
+    s = sub.add_parser("miss", parents=[common, scoped, advisor_opt],
+                       help="kaçan aramayı beklenen notla kaydet veya listele")
+    s.add_argument("--query", help="hedefi kaçıran arama sorgusu")
+    s.add_argument("--expected", help="çıkması beklenen notun kasa içi yolu")
+    s.add_argument("--note", help="isteğe bağlı kısa açıklama")
+    s.add_argument("--list", action="store_true", help="kayıtlı kaçan aramaları listele")
+    s.set_defaults(func=cmd_miss)
+
+    s = sub.add_parser("eval", parents=[common, advisor_opt],
+                       help="kayıtlı kaçan aramaları ve (verilirse) holdout soru setini ölç")
+    s.add_argument("--project", help="yalnız belirtilen proje slug'ı için ölç")
+    s.add_argument("--holdout", help="daha önce görülmemiş ayrı holdout/taban JSON soru seti yolu")
+    s.add_argument("--limit", type=int, default=10, help="arama derinliği (varsayılan: 10)")
+    s.set_defaults(func=cmd_eval)
 
     s = sub.add_parser("doctor", parents=[common], help="kurulum sağlık denetimi")
     s.set_defaults(func=cmd_doctor)
