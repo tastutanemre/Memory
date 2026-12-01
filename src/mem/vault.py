@@ -1199,17 +1199,19 @@ def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
     """Gorev ipucu yokken: kapsamdaki aktif/superseded olmayan notlarin etiket bazli konu dizini."""
     if slug:
         rows = conn.execute(
-            "SELECT doc_id, kind, project, frontmatter_json FROM documents "
+            "SELECT doc_id, title, kind, project, frontmatter_json FROM documents "
             "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
             "AND (project = ? OR (project IS NULL AND doc_id LIKE 'knowledge/%')) "
-            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes)",
+            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
+            "ORDER BY COALESCE(updated_at, created_at, '') DESC, doc_id ASC",
             (slug,),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT doc_id, kind, project, frontmatter_json FROM documents "
+            "SELECT doc_id, title, kind, project, frontmatter_json FROM documents "
             "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
-            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes)"
+            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
+            "ORDER BY COALESCE(updated_at, created_at, '') DESC, doc_id ASC"
         ).fetchall()
 
     total_docs = 0
@@ -1217,6 +1219,7 @@ def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
     shared_docs = 0
     tag_counts: dict[str, int] = {}
     untagged = 0
+    untagged_samples: list[dict] = []
     for row in rows:
         doc_id = row["doc_id"]
         if doc_id in skip:
@@ -1229,6 +1232,8 @@ def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
         tags = _doc_tags_from_frontmatter(row["frontmatter_json"])
         if not tags:
             untagged += 1
+            if len(untagged_samples) < 2:
+                untagged_samples.append({"doc_id": doc_id, "title": row["title"]})
         else:
             for t in tags:
                 tag_counts[t] = tag_counts.get(t, 0) + 1
@@ -1242,6 +1247,7 @@ def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
         "shared_docs": shared_docs,
         "groups": [{"tag": t, "count": c} for t, c in top],
         "untagged": untagged,
+        "untagged_samples": untagged_samples,
         "extra_tags": extra_tags,
     }
 
@@ -1305,7 +1311,11 @@ def _render_topic_index_fit(topic_index: dict, remaining: int, slug: str | None)
         lines.append(line)
         used += 1 + len(line)
     if topic_index["untagged"] > 0:
-        line = f"- **etiketsiz** ({topic_index['untagged']} not) → `memory_search(...)`"
+        samples = topic_index.get("untagged_samples") or []
+        calls = ", ".join(f"`{_format_memory_read(u['doc_id'])}`" for u in samples)
+        rem_untagged = topic_index["untagged"] - len(samples)
+        more = f" (+{rem_untagged} not)" if rem_untagged > 0 else ""
+        line = f"- **etiketsiz** ({topic_index['untagged']} not) → {calls}{more}"
         if used + 1 + len(line) + len(footer) <= remaining:
             lines.append(line)
     return "\n".join(lines) + footer

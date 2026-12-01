@@ -172,6 +172,8 @@ class BootstrapMapModeTests(IsolatedCase):
         self.assertGreaterEqual(ti["untagged"], 1)
         self.assertIn("**onbellek**", idx_res["text"])
         self.assertIn("**etiketsiz**", idx_res["text"])
+        self.assertNotIn("memory_search(...)", idx_res["text"])
+        self.assertIn('memory_read("projects/svc-alpha/', idx_res["text"])
         self.assertNotIn("Beta Gizli Önbellek", idx_res["text"])
         # Topic index must NOT inflate bootstrap_hits on individual decisions
         conn = store.connect(s)
@@ -241,6 +243,29 @@ class BootstrapMapModeTests(IsolatedCase):
         self.assertIn('memory_read("projects/edge-map/Acik-Konular.md")', trunc_res["text"])
         self.assertIn('memory_read("projects/edge-map/Son-Oturum.md", heading="', trunc_res["text"])
         self.assertIn("claude-edge-s1", trunc_res["text"])
+
+    def test_topic_index_tag_only_search_and_concrete_untagged_line(self):
+        v, s = self.make_vault("personal")
+        repo = self.make_repo("tag-only")
+        vault.register_project(v, "tag-only", [str(repo)], state_dir=s)
+
+        # Two notes where the tag 'zilverorkide' appears ONLY in frontmatter tags (not title or body)
+        d1 = vault.record_decision(
+            v, "tag-only", "Birinci Not", "Gövdede etiket kelimesi geçmiyor",
+            tags=["zilverorkide"], state_dir=s,
+        )
+        d2 = vault.record_decision(
+            v, "tag-only", "İkinci Not", "Başka bir düz açıklama metni",
+            tags=["zilverorkide"], state_dir=s,
+        )
+        idx_res = vault.bootstrap_context(v, s, project="tag-only", mode="map")
+        self.assertIn('**zilverorkide** (2 not) → `memory_search(query="zilverorkide")`', idx_res["text"])
+        self.assertNotIn("memory_search(...)", idx_res["text"])
+
+        # Executing the exact query suggested by the topic index must return BOTH notes
+        hits = vault.search_memory(v, "zilverorkide", project="tag-only", state_dir=s)
+        hit_ids = {h["doc_id"] for h in hits}
+        self.assertEqual(hit_ids, {d1["path"], d2["path"]})
 
     def test_cli_mcp_and_doctor_for_bootstrap_mode(self):
         v, s = self.make_vault("personal")

@@ -14,7 +14,7 @@ from pathlib import Path
 from .frontmatter import parse_markdown, parse_markdown_with_offset
 from .turkish import index_tokens
 
-SCHEMA_USER_VERSION = 4
+SCHEMA_USER_VERSION = 5
 PASSAGE_TARGET = 900
 _SKIP_DIRS = {".obsidian", ".git", "node_modules"}
 
@@ -111,21 +111,23 @@ def connect(state_dir) -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=10000")
-    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
+    prev_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+    if prev_ver < SCHEMA_USER_VERSION:
         conn.executescript(_SCHEMA)
-        _migrate(conn)
+        _migrate(conn, prev_ver)
         conn.execute(f"PRAGMA user_version={SCHEMA_USER_VERSION}")
     return conn
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """v1 -> v2: pasaj duzeyinde proje sutunu; v3 -> v4: doc_usage read_hits/last_read_at."""
+def _migrate(conn: sqlite3.Connection, prev_ver: int = 0) -> None:
+    """v1 -> v2: pasaj proje sutunu; v3 -> v4: doc_usage read_hits/last_read_at; v4 -> v5: frontmatter etiket FTS."""
     p_cols = {r[1] for r in conn.execute("PRAGMA table_info(passages)")}
     u_cols = {r[1] for r in conn.execute("PRAGMA table_info(doc_usage)")}
     need_passages = "project" not in p_cols
     need_read_hits = "read_hits" not in u_cols
     need_last_read = "last_read_at" not in u_cols
-    if not (need_passages or need_read_hits or need_last_read):
+    need_tag_reindex = 0 < prev_ver < 5
+    if not (need_passages or need_read_hits or need_last_read or need_tag_reindex):
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -142,6 +144,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE doc_usage ADD COLUMN read_hits INTEGER NOT NULL DEFAULT 0")
         if "last_read_at" not in u_cols:
             conn.execute("ALTER TABLE doc_usage ADD COLUMN last_read_at TEXT")
+        if need_tag_reindex:
+            # Frontmatter etiketlerinin shadow_terms'e girmesi icin mevcut notlari bir kez yeniden indeksle
+            conn.execute("UPDATE documents SET mtime_ns = -1")
     except BaseException:
         conn.execute("ROLLBACK")
         raise
@@ -568,8 +573,10 @@ def _index_doc(conn, doc_id: str, data: bytes, st) -> tuple[list[str], list[str]
         (doc_id, title, kind, project, status, trust, st.st_mtime_ns, st.st_size, sha,
          created, updated, json.dumps(meta, ensure_ascii=False, default=str)),
     )
+    tag_str = " ".join(_as_list(meta.get("tags")))
     for ord_, (heading, ptext, pproj) in enumerate(doc_passages(doc_id, body, title, project)):
-        shadow = index_tokens(f"{title} {heading} {ptext}")
+        raw_shadow = f"{title} {heading} {tag_str} {ptext}" if tag_str else f"{title} {heading} {ptext}"
+        shadow = index_tokens(raw_shadow)
         conn.execute(
             "INSERT INTO passages(doc_id, ord, title, heading_path, body, shadow_terms, project) "
             "VALUES (?,?,?,?,?,?,?)",
