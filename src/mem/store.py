@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from .frontmatter import parse_markdown
+from .frontmatter import parse_markdown, parse_markdown_with_offset
 from .turkish import index_tokens
 
 SCHEMA_USER_VERSION = 3
@@ -363,17 +363,21 @@ def doc_passages(doc_id: str, body: str, title: str, project: str | None) -> lis
 
 
 def _body_start_line(full_text: str) -> tuple[int, str]:
-    """Tam dosya metninden (govdenin 1-tabanli baslangic satiri, govde metni) dondurur.
+    """Tam dosya metninden (govdenin 1-tabanli baslangic satiri, govde metni) dondurur (parse_markdown ile ortak)."""
+    _, body, start_line = parse_markdown_with_offset(full_text)
+    return start_line, body
 
-    parse_markdown ile ayni kural: UTF-8 BOM (\ufeff) ve YAML '...' kapanisini destekler.
-    """
-    norm = full_text.replace("\r\n", "\n")
-    lines = norm.split("\n")
-    if lines and lines[0].lstrip("\ufeff").strip() == "---":
-        for i in range(1, len(lines)):
-            if lines[i].strip() in ("---", "..."):
-                return i + 2, "\n".join(lines[i + 1 :])
-    return 1, norm.lstrip("\ufeff")
+
+def _trim_blank_edges(lines: list[str], start_idx: int, end_idx: int) -> tuple[int, int, str] | None:
+    """Yalniz bastaki ve sondaki bos satirlari kirpar; icerik satirlarinin girintisini korur."""
+    s, e = start_idx, end_idx
+    while s <= e and not lines[s].strip():
+        s += 1
+    while e >= s and not lines[e].strip():
+        e -= 1
+    if s > e:
+        return None
+    return s, e, "\n".join(lines[s : e + 1])
 
 
 def _extract_heading_sections(lines: list[str], base_line: int, title: str, project: str | None) -> list[dict]:
@@ -396,30 +400,33 @@ def _extract_heading_sections(lines: list[str], base_line: int, title: str, proj
     out: list[dict] = []
     n = len(lines)
     first_h = headings[0][2] if headings else n
-    preamble = "\n".join(lines[:first_h]).strip()
-    if preamble and title:
-        out.append({
-            "heading": title,
-            "start_line": base_line,
-            "end_line": base_line + max(0, first_h - 1),
-            "text": preamble,
-            "project": project,
-        })
+    if first_h > 0 and title:
+        trimmed = _trim_blank_edges(lines, 0, first_h - 1)
+        if trimmed is not None:
+            ps, pe, ptext = trimmed
+            out.append({
+                "heading": title,
+                "start_line": base_line + ps,
+                "end_line": base_line + pe,
+                "text": ptext,
+                "project": project,
+            })
     for pos, (level, hpath, start_idx) in enumerate(headings):
         end_idx = n - 1
         for next_level, _nh, next_idx in headings[pos + 1 :]:
             if next_level <= level:
                 end_idx = next_idx - 1
                 break
-        while end_idx > start_idx and not lines[end_idx].strip():
-            end_idx -= 1
-        out.append({
-            "heading": hpath,
-            "start_line": base_line + start_idx,
-            "end_line": base_line + end_idx,
-            "text": "\n".join(lines[start_idx : end_idx + 1]).strip(),
-            "project": project,
-        })
+        trimmed = _trim_blank_edges(lines, start_idx, end_idx)
+        if trimmed is not None:
+            ss, se, stext = trimmed
+            out.append({
+                "heading": hpath,
+                "start_line": base_line + ss,
+                "end_line": base_line + se,
+                "text": stext,
+                "project": project,
+            })
     return out
 
 

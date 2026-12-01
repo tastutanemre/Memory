@@ -212,6 +212,28 @@ class ReadSectionAndLinesTests(IsolatedCase):
         self.assertNotIn("title: BOM Notu", bom_res["section"])
         self.assertIn("Giriş paragrafı.", bom_res["section"])
 
+        # 5) Cok satirli YAML aciklamasinda girintili '---' kapanis sayilmamali + 4-bosluk kod girintisi korunmali
+        yaml_rel = "projects/alpha/YamlGirinti.md"
+        (self.root / yaml_rel).write_text(
+            "---\n"
+            "title: Girinti Notu\n"
+            "description: |\n"
+            "  ilk satir\n"
+            "  ---\n"
+            "  ikinci satir\n"
+            "project: alpha\n"
+            "---\n\n"
+            "    indented_code_line()\n\n"
+            "## Alt Bölüm\n"
+            "Metin.\n",
+            encoding="utf-8",
+        )
+        y_res = vault.read_note(self.root, yaml_rel, project="alpha", heading="Girinti Notu")
+        self.assertEqual(y_res["start_line"], 10)
+        self.assertEqual(y_res["end_line"], 10)
+        self.assertEqual(y_res["section"], "    indented_code_line()")
+        self.assertNotIn("ikinci satir", y_res["section"])
+
 
 if __name__ == "__main__":
     unittest.main()
