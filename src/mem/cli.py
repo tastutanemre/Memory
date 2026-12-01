@@ -347,6 +347,40 @@ def cmd_session_undo(args) -> int:
     return EXIT_OK
 
 
+def cmd_audit(args) -> int:
+    root, sd = _vault_ctx(args)
+    scope = _scope_or_exit(args, root)
+    if scope["status"] != "ok":
+        return _unregistered(args, scope)
+    res = vault.audit_memory(root, project=scope["project"], state_dir=sd)
+    sm = res["summary"]
+    lines = [
+        f"Hafıza doğruluk denetimi (salt okuma, taranan={res['scanned_docs']}): "
+        f"kırık bağlantı={sm['broken_links']} ({sm['broken_link_targets']} hedef), "
+        f"eskimiş adayı={sm['stale_completed']}, doğrulanamadı={sm['unverified']}"
+    ]
+    if res["broken_link_groups"]:
+        lines.append("\n## Kırık bağlantılar (hedefe göre)")
+        for g in res["broken_link_groups"]:
+            sample = ", ".join(f"{s['doc_id']}:{s['line']}" for s in g["sources"][:4])
+            more = f" (+{g['count'] - 4})" if g["count"] > 4 else ""
+            lines.append(f"- {g['target']} ({g['count']} kaynak: {sample}{more})")
+    if res["stale_completed"]:
+        lines.append("\n## Eskimiş adayları (sonradan tamamlanma kanıtı var; kesin hüküm değildir)")
+        for s in res["stale_completed"]:
+            ids = ", ".join(s["matched_ids"])
+            lines.append(
+                f"- {s['doc_id']}:{s['line']} — {s['text']} "
+                f"[eşleşen: {ids}; kanıt: {s['evidence_path']} ({s['evidence_date'] or '-'}) — {s['evidence_excerpt']}]"
+            )
+    if res["unverified"]:
+        lines.append("\n## Doğrulanamadı")
+        for u in res["unverified"]:
+            lines.append(f"- {u['doc_id']}:{u['line']} — {u['text']} ({u['reason']})")
+    _out(args, res, "\n".join(lines))
+    return EXIT_OK
+
+
 def cmd_sync(args) -> int:
     root, sd = _vault_ctx(args)
     res = vault.sync_index(root, sd)
@@ -976,6 +1010,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("doctor", parents=[common], help="kurulum sağlık denetimi")
     s.set_defaults(func=cmd_doctor)
+
+    s = sub.add_parser("audit", parents=[common, scoped],
+                       help="salt okunur içerik denetimi (kırık bağlantılar + iş/PR tamamlanma kanıtı)")
+    s.set_defaults(func=cmd_audit)
 
     s = sub.add_parser("setup", parents=[common, advisor_opt],
                        help="tek komutta kurulum/güncelleme (kasa + proje + istemci + skill)")

@@ -30,6 +30,7 @@ from .lock import (
 )
 from .search import search_vault, searchable_doc_where
 from .turkish import fold_tr, missing_query_terms
+from .audit import audit_memory
 from . import writelog
 
 __all__ = [
@@ -56,6 +57,7 @@ __all__ = [
     "eval_search_misses",
     "session_writes",
     "session_undo_preview",
+    "audit_memory",
     "slugify",
 ]
 
