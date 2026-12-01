@@ -1052,7 +1052,7 @@ def _read_if_exists(root: Path, doc_id: str) -> str | None:
     return None
 
 
-def _trim_tail(text: str, limit: int, min_keep: int | None = None) -> str:
+def _trim_tail(text: str, limit: int, min_keep: int | None = None, hint: str | None = None) -> str:
     if len(text) <= limit:
         return text
     cap = max(0, limit)
@@ -1069,7 +1069,8 @@ def _trim_tail(text: str, limit: int, min_keep: int | None = None) -> str:
         trimmed = cut.rstrip("\n")
         if len(trimmed) < floor:
             trimmed = text[:floor]
-    return trimmed + "\n…(kısaltıldı; tamamı için memory_read kullan)"
+    suffix = hint or "…(kısaltıldı; tamamı için memory_read kullan)"
+    return trimmed + "\n" + suffix
 
 
 _KIND_LABELS = {
@@ -1080,24 +1081,39 @@ _KIND_LABELS = {
     "overview": "genel bakış",
 }
 MAP_HINT_LIMIT = 8
-MAP_TOPIC_LIMIT = 12
+MAP_TOPIC_GROUPS = 10
 
 
-def _one_line_cue(text: str, max_len: int = 110) -> str:
-    """Kisa tek satirlik 'ne zaman ac' ozeti uretir."""
-    lines: list[str] = []
-    for raw in (text or "").replace("\r\n", "\n").split("\n"):
-        s = raw.strip()
-        if not s or s.startswith("#") or s.startswith("Proje: [[") or s.startswith("<!--"):
+def _doc_tags_from_frontmatter(raw_json: str | None) -> list[str]:
+    if not raw_json:
+        return []
+    try:
+        fm = json.loads(raw_json)
+    except ValueError:
+        return []
+    raw = fm.get("tags")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in raw:
+        if not isinstance(t, str):
             continue
-        lines.append(s)
-        if len(" ".join(lines)) >= max_len + 20:
-            break
-    flat = " ".join(" ".join(lines).split()).strip("… ").strip()
-    if len(flat) <= max_len:
-        return flat
-    cut = flat[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-")
-    return (cut or flat[:max_len].rstrip()) + "…"
+        s = t.strip().lower()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _format_memory_read(doc_id: str, heading: str | None = None) -> str:
+    q_doc = json.dumps(doc_id, ensure_ascii=False)
+    if heading:
+        q_head = json.dumps(heading, ensure_ascii=False)
+        return f"memory_read({q_doc}, heading={q_head})"
+    return f"memory_read({q_doc})"
 
 
 def _compact_threads_for_map(threads_body: str, slug: str) -> str:
@@ -1108,147 +1124,191 @@ def _compact_threads_for_map(threads_body: str, slug: str) -> str:
         parts.append("\n".join(f"- [ ] {it.text} <!-- t:{it.id} h:{it.owner} -->" for it in items))
     ft = free_text.strip()
     if ft:
+        doc_call = _format_memory_read(f"projects/{slug}/Acik-Konular.md")
         if len(ft) <= 220:
             parts.append(ft)
         else:
             sub_heads = [ln.lstrip("# ").strip() for ln in ft.split("\n") if ln.lstrip().startswith("##")]
             if sub_heads:
-                parts.append(
-                    f"Serbest not başlıkları: {', '.join(sub_heads[:6])}"
-                    f" (`memory_read(\"projects/{slug}/Acik-Konular.md\")` ile aç)"
-                )
+                parts.append(f"Serbest not başlıkları: {', '.join(sub_heads[:6])} (`{doc_call}` ile aç)")
             else:
-                parts.append(
-                    f"{_one_line_cue(ft, 160)} (`memory_read(\"projects/{slug}/Acik-Konular.md\")` ile aç)"
-                )
+                parts.append(f"Serbest notlar mevcut (`{doc_call}` ile aç)")
     return "\n\n".join(parts) if parts else "(açık konu yok)"
 
 
-def _compact_session_for_map(last_display: str, slug: str) -> str:
+def _compact_session_for_map(last_display: str, slug: str) -> tuple[str, str | None]:
     """Harita modunda en son oturum kartini tam tutar, onceki kartlari tek satirlik dizine indirir."""
     _header, cards = _split_cards(last_display)
     if not cards:
-        return last_display.strip()
+        return last_display.strip(), None
+    latest_head = cards[0].split("\n", 1)[0].lstrip("# ").strip() or None
     out = [cards[0].strip()]
     if len(cards) > 1:
         older_heads = [c.split("\n", 1)[0].lstrip("# ").strip() for c in cards[1:]]
+        q_doc = json.dumps(f"projects/{slug}/Son-Oturum.md", ensure_ascii=False)
         out.append(
-            f"Önceki oturumlar (`memory_read(\"projects/{slug}/Son-Oturum.md\", heading=...)` ile aç): "
+            f"Önceki oturumlar (`memory_read({q_doc}, heading=...)` ile aç): "
             + "; ".join(older_heads)
         )
-    return "\n\n".join(out)
+    return "\n\n".join(out), latest_head
 
 
-def _build_map_entries(
+def _build_map_hint_entries(
     conn,
     slug: str | None,
-    task_hint: str | None,
+    task_hint: str,
     skip: set[str],
     ctx: _Ctx,
     reranker,
     syn_groups,
 ) -> list[dict]:
-    """Harita modu icin otomatik 'ne zaman ac -> hangi bolum' satirlarini uretir."""
+    """Gorev ipucu varken: ilgili en fazla 8 kaynak (baslik + etiketler + memory_read hedefi)."""
     entries: list[dict] = []
-    if task_hint and task_hint.strip():
-        seen: set[tuple[str, str]] = set()
-        for r in search_vault(
-            conn, task_hint, project=slug, limit=14,
-            kinds=["decision", "rule", "knowledge", "note", "overview"],
-            reranker=_gate_external(ctx, reranker),
-            synonym_groups=syn_groups,
-        ):
-            doc_id = r["doc_id"]
-            if doc_id in skip:
-                continue
-            hp = (r.get("heading_path") or "").strip()
-            key = (doc_id, hp)
-            if key in seen:
-                continue
-            seen.add(key)
-            entries.append({
-                "doc_id": doc_id,
-                "title": r["title"],
-                "kind": r["kind"],
-                "heading_path": hp,
-                "cue": _one_line_cue(r.get("snippet") or r["title"]),
-                "score": r.get("score"),
-                "shared": bool(slug and doc_id.startswith("knowledge/")),
-            })
-            if len(entries) >= MAP_HINT_LIMIT:
-                break
-        return entries
-
-    # task_hint yoksa: aktif, guvenilir, superseded olmayan notlardan konu dizini
-    if slug:
-        rows = conn.execute(
-            "SELECT doc_id, title, kind, project FROM documents "
-            "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
-            "AND (project = ? OR (project IS NULL AND doc_id LIKE 'knowledge/%')) "
-            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
-            "ORDER BY CASE WHEN project = ? THEN 0 ELSE 1 END, "
-            "CASE kind WHEN 'overview' THEN 0 WHEN 'decision' THEN 1 WHEN 'knowledge' THEN 2 ELSE 3 END, "
-            "COALESCE(updated_at, created_at, '') DESC, doc_id ASC",
-            (slug, slug),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT doc_id, title, kind, project FROM documents "
-            "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
-            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes) "
-            "ORDER BY CASE kind WHEN 'overview' THEN 0 WHEN 'decision' THEN 1 WHEN 'knowledge' THEN 2 ELSE 3 END, "
-            "COALESCE(updated_at, created_at, '') DESC, doc_id ASC"
-        ).fetchall()
-    for row in rows:
-        doc_id = row["doc_id"]
+    seen: set[tuple[str, str]] = set()
+    for r in search_vault(
+        conn, task_hint, project=slug, limit=14,
+        kinds=["decision", "rule", "knowledge", "note", "overview"],
+        reranker=_gate_external(ctx, reranker),
+        synonym_groups=syn_groups,
+    ):
+        doc_id = r["doc_id"]
         if doc_id in skip:
             continue
-        p = conn.execute(
-            "SELECT heading_path, body FROM passages WHERE doc_id = ? ORDER BY ord ASC LIMIT 1",
-            (doc_id,),
-        ).fetchone()
-        cue = _one_line_cue(p["body"] if p else row["title"]) or row["title"]
+        hp = (r.get("heading_path") or "").strip()
+        key = (doc_id, hp)
+        if key in seen:
+            continue
+        seen.add(key)
+        row = conn.execute("SELECT frontmatter_json FROM documents WHERE doc_id = ?", (doc_id,)).fetchone()
+        tags = _doc_tags_from_frontmatter(row["frontmatter_json"] if row else None)
         entries.append({
             "doc_id": doc_id,
-            "title": row["title"],
-            "kind": row["kind"],
-            "heading_path": "",
-            "cue": cue,
-            "score": None,
-            "shared": bool(slug and row["project"] is None),
+            "title": r["title"],
+            "kind": r["kind"],
+            "heading_path": hp,
+            "tags": tags,
+            "score": r.get("score"),
+            "shared": bool(slug and doc_id.startswith("knowledge/")),
         })
-        if len(entries) >= MAP_TOPIC_LIMIT:
+        if len(entries) >= MAP_HINT_LIMIT:
             break
     return entries
 
 
-def _format_map_section(entries: list[dict], has_task_hint: bool) -> str:
+def _build_topic_index(conn, slug: str | None, skip: set[str]) -> dict:
+    """Gorev ipucu yokken: kapsamdaki aktif/superseded olmayan notlarin etiket bazli konu dizini."""
+    if slug:
+        rows = conn.execute(
+            "SELECT doc_id, kind, project, frontmatter_json FROM documents "
+            "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
+            "AND (project = ? OR (project IS NULL AND doc_id LIKE 'knowledge/%')) "
+            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes)",
+            (slug,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT doc_id, kind, project, frontmatter_json FROM documents "
+            "WHERE status='active' AND trust='trusted' AND kind IN ('decision','knowledge','note','overview') "
+            "AND doc_id NOT IN (SELECT older_doc_id FROM supersedes)"
+        ).fetchall()
+
+    total_docs = 0
+    proj_docs = 0
+    shared_docs = 0
+    tag_counts: dict[str, int] = {}
+    untagged = 0
+    for row in rows:
+        doc_id = row["doc_id"]
+        if doc_id in skip:
+            continue
+        total_docs += 1
+        if slug and row["project"] is None:
+            shared_docs += 1
+        else:
+            proj_docs += 1
+        tags = _doc_tags_from_frontmatter(row["frontmatter_json"])
+        if not tags:
+            untagged += 1
+        else:
+            for t in tags:
+                tag_counts[t] = tag_counts.get(t, 0) + 1
+
+    ranked = sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    top = ranked[:MAP_TOPIC_GROUPS]
+    extra_tags = len(ranked) - len(top)
+    return {
+        "total_docs": total_docs,
+        "project_docs": proj_docs,
+        "shared_docs": shared_docs,
+        "groups": [{"tag": t, "count": c} for t, c in top],
+        "untagged": untagged,
+        "extra_tags": extra_tags,
+    }
+
+
+def _render_map_hint_fit(entries: list[dict], remaining: int) -> tuple[str, list[str]]:
+    """Harita satirlarini butun olarak remaining butceye sigdirir; yalniz tam gosterilen doc_id'leri dondurur."""
+    if not entries:
+        return "(bu kapsamda haritalanacak ek not yok; gerekirse memory_search kullan)", []
+    footer = (
+        "\n> Not: Harita satırları yalnız işaretçidir; ayrıntı gerektiğinde ilgili bölümü "
+        "`memory_read` ile, diğer konular için `memory_search` ile aç."
+    )
     lines: list[str] = []
+    shown_ids: list[str] = []
+    used = 0
     for e in entries:
         label = _KIND_LABELS.get(e["kind"], e["kind"])
         if e.get("shared"):
             label += ", ortak"
-        doc_id = e["doc_id"]
-        hp = (e.get("heading_path") or "").strip()
-        target = (
-            f'`memory_read("{doc_id}", heading="{hp}")`'
-            if hp
-            else f'`memory_read("{doc_id}")`'
-        )
-        cue = e.get("cue") or e["title"]
-        lines.append(f"- **{e['title']}** ({label}) — {cue} → {target}")
+        tags = e.get("tags") or []
+        tag_part = f" [{', '.join(tags[:5])}]" if tags else ""
+        target = _format_memory_read(e["doc_id"], e.get("heading_path") or None)
+        line = f"- **{e['title']}** ({label}){tag_part} → `{target}`"
+        add_len = len(line) + (1 if lines else 0)
+        if used + add_len + len(footer) > remaining:
+            continue
+        lines.append(line)
+        used += add_len
+        if e["doc_id"] not in shown_ids:
+            shown_ids.append(e["doc_id"])
     if not lines:
+        return "(bütçe nedeniyle harita atlandı; memory_search ile ara)", []
+    return "\n".join(lines) + footer, shown_ids
+
+
+def _render_topic_index_fit(topic_index: dict, remaining: int, slug: str | None) -> str:
+    """Etiket gruplu konu dizinini butun satirlar halinde remaining butceye sigdirir."""
+    total = topic_index["total_docs"]
+    if total == 0:
         return "(bu kapsamda haritalanacak ek not yok; gerekirse memory_search kullan)"
-    hint_note = (
-        "Harita satırları görev ipucuna göre seçilmiş işaretçilerdir"
-        if has_task_hint
-        else "Harita satırları kapsam konu dizinidir"
+    if slug:
+        summary = (
+            f"Kapsamda toplam **{total}** aktif not "
+            f"({topic_index['project_docs']} proje, {topic_index['shared_docs']} ortak)."
+        )
+    else:
+        summary = f"Kasada toplam **{total}** aktif not."
+    footer_extra = (
+        f" (+{topic_index['extra_tags']} diğer etiket)" if topic_index["extra_tags"] > 0 else ""
     )
-    lines.append(
-        f"\n> Not: {hint_note}; ayrıntı gerektiğinde ilgili bölümü `memory_read` ile, "
-        "diğer konular için `memory_search` ile aç."
-    )
-    return "\n".join(lines)
+    footer = f"\n> İlgili konuyu açmak için `memory_search` kullan{footer_extra}."
+    if len(summary) + len(footer) > remaining:
+        return "(bütçe nedeniyle harita atlandı; memory_search ile ara)"
+    lines = [summary]
+    used = len(summary)
+    for g in topic_index["groups"]:
+        q_tag = json.dumps(g["tag"], ensure_ascii=False)
+        line = f"- **{g['tag']}** ({g['count']} not) → `memory_search(query={q_tag})`"
+        if used + 1 + len(line) + len(footer) > remaining:
+            break
+        lines.append(line)
+        used += 1 + len(line)
+    if topic_index["untagged"] > 0:
+        line = f"- **etiketsiz** ({topic_index['untagged']} not) → `memory_search(...)`"
+        if used + 1 + len(line) + len(footer) <= remaining:
+            lines.append(line)
+    return "\n".join(lines) + footer
 
 
 def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None = None,
@@ -1284,21 +1344,25 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
         syn_groups = config.load_synonyms(ctx.vault_root)
         relevant: list[dict] = []
         map_entries: list[dict] = []
+        topic_index: dict | None = None
+        has_hint = bool(task_hint and task_hint.strip())
         if mode == "map":
-            map_entries = _build_map_entries(conn, slug, task_hint, skip, ctx, reranker, syn_groups)
-            if task_hint and task_hint.strip():
+            if has_hint:
+                map_entries = _build_map_hint_entries(conn, slug, task_hint, skip, ctx, reranker, syn_groups)
                 relevant = [
                     {
                         "doc_id": e["doc_id"],
                         "title": e["title"],
                         "kind": e["kind"],
                         "heading_path": e["heading_path"],
-                        "snippet": e["cue"],
+                        "tags": e["tags"],
                         "score": e["score"],
                     }
                     for e in map_entries
                 ]
-        elif task_hint and task_hint.strip():
+            else:
+                topic_index = _build_topic_index(conn, slug, skip)
+        elif has_hint:
             for r in search_vault(conn, task_hint, project=slug, limit=10,
                                   kinds=["decision", "rule", "knowledge", "note", "overview"],
                                   reranker=_gate_external(ctx, reranker),
@@ -1323,42 +1387,52 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
                 f"\n\n> Not: Zorunlu kurallar ({len(text)} karakter) {budget_chars} karakterlik bütçeyi aştı; "
                 "açık konular ve son oturum taban payla eklendi."
             )
-        handoff: list[tuple[str, str]] = []
+        handoff: list[tuple[str, str, str | None]] = []
         if threads is not None:
-            threads_out = _compact_threads_for_map(threads, slug) if mode == "map" else threads
-            handoff.append((f"## Açık konular ({slug})", threads_out))
+            if mode == "map":
+                threads_out = _compact_threads_for_map(threads, slug)
+                t_hint = f"…(kısaltıldı; tamamı için {_format_memory_read(f'projects/{slug}/Acik-Konular.md')} kullan)"
+            else:
+                threads_out = threads
+                t_hint = None
+            handoff.append((f"## Açık konular ({slug})", threads_out, t_hint))
             sources.append(f"projects/{slug}/Acik-Konular.md")
         last_display = _strip_session_open_threads(last) if (last is not None and threads is not None) else last
         if last_display is not None and last_display.strip():
-            last_out = _compact_session_for_map(last_display, slug) if mode == "map" else last_display
-            handoff.append((f"## Son oturum ({slug})", last_out))
+            if mode == "map":
+                last_out, latest_head = _compact_session_for_map(last_display, slug)
+                l_hint = (
+                    f"…(kısaltıldı; tamamı için "
+                    f"{_format_memory_read(f'projects/{slug}/Son-Oturum.md', latest_head)} kullan)"
+                )
+            else:
+                last_out = last_display
+                l_hint = None
+            handoff.append((f"## Son oturum ({slug})", last_out, l_hint))
             sources.append(f"projects/{slug}/Son-Oturum.md")
-        for idx, (heading, content) in enumerate(handoff):
+        for idx, (heading, content, trim_hint) in enumerate(handoff):
             remaining = budget_chars - len(text) - len(heading) - 4
             handoff_left = len(handoff) - idx
             share = max(MIN_HANDOFF_CHARS, remaining // handoff_left)
             limit = max(MIN_HANDOFF_CHARS, min(remaining, share))
-            text += f"\n\n{heading}\n\n" + _trim_tail(content, limit, min_keep=MIN_HANDOFF_CHARS)
+            text += f"\n\n{heading}\n\n" + _trim_tail(content, limit, min_keep=MIN_HANDOFF_CHARS, hint=trim_hint)
 
         shown_relevant_ids: list[str] = []
         if mode == "map":
-            has_hint = bool(task_hint and task_hint.strip())
             heading = (
                 "## Bilgi haritası (görev ipucu — ne zaman aç → hangi bölüm)"
                 if has_hint
-                else "## Bilgi haritası (konu dizini — ne zaman aç → hangi bölüm)"
+                else "## Bilgi haritası (konu dizini)"
             )
-            sources.extend(e["doc_id"] for e in map_entries if e["doc_id"] not in sources)
             remaining = budget_chars - len(text) - len(heading) - 4
             if remaining < 120:
                 text += f"\n\n{heading}\n\n(bütçe nedeniyle harita atlandı; memory_search ile ara)"
-            else:
-                map_body = _format_map_section(map_entries, has_hint)
-                shown_map = _trim_tail(map_body, remaining)
+            elif has_hint:
+                shown_map, shown_relevant_ids = _render_map_hint_fit(map_entries, remaining)
+                sources.extend(doc_id for doc_id in shown_relevant_ids if doc_id not in sources)
                 text += f"\n\n{heading}\n\n" + shown_map
-                shown_relevant_ids = [
-                    e["doc_id"] for e in map_entries if f'"{e["doc_id"]}"' in shown_map
-                ]
+            else:
+                text += f"\n\n{heading}\n\n" + _render_topic_index_fit(topic_index, remaining, slug)
         elif relevant:
             rel = "\n\n".join(f"- **{r['title']}** (`{r['doc_id']}`)\n  {r['snippet']}" for r in relevant)
             heading = "## İlgili notlar (görev ipucu)"
@@ -1408,6 +1482,8 @@ def bootstrap_context(vault_root, state_dir=None, cwd=None, project: str | None 
     }
     if mode == "map":
         out["map_items"] = map_entries
+        if topic_index is not None:
+            out["topic_index"] = topic_index
     return out
 
 

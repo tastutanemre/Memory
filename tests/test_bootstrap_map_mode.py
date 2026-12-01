@@ -8,7 +8,7 @@ import json
 import unittest
 
 from _helpers import IsolatedCase
-from mem import cli, config, mcp_server, vault
+from mem import cli, config, mcp_server, store, vault
 
 
 class BootstrapMapModeTests(IsolatedCase):
@@ -135,32 +135,55 @@ class BootstrapMapModeTests(IsolatedCase):
             context="kuyruk önbellek dağıtık", supersedes=[old_dec["path"]], state_dir=s,
         )
         topics = [
-            ("Önbellek Süresi Politikası", "Redis TTL süresi on beş dakika olacak"),
-            ("Kuyruk Yeniden Deneme", "Kuyruk tüketicisi üstel geri çekilme uygular"),
-            ("Önbellek Geçersiz Kılma", "Yazma sonrası önbellek anahtarı olayla silinir"),
-            ("Kuyruk Ölü Mektup Kanalı", "Üç hatadan sonra kuyruk mesajı DLQ'ya gider"),
-            ("Önbellek Sıkıştırma Biçimi", "Büyük önbellek değerleri gzip ile saklanır"),
-            ("Kuyruk Öncelik Katmanları", "Kritik kuyruk işleri ayrı kanala yönlenir"),
-            ("Önbellek Bölge Ayrımı", "Her kiracı önbellek önekiyle izole edilir"),
-            ("Kuyruk Geri Basınç Limiti", "Kuyruk derinliği üst sınırda üreticiyi yavaşlatır"),
+            ("Önbellek Süresi Politikası", "Redis TTL süresi on beş dakika olacak", ["onbellek", "redis"]),
+            ("Kuyruk Yeniden Deneme", "Kuyruk tüketicisi üstel geri çekilme uygular", ["kuyruk", "dayaniklilik"]),
+            ("Önbellek Geçersiz Kılma", "Yazma sonrası önbellek anahtarı olayla silinir", ["onbellek", "olay"]),
+            ("Kuyruk Ölü Mektup Kanalı", "Üç hatadan sonra kuyruk mesajı DLQ'ya gider", ["kuyruk"]),
+            ("Önbellek Sıkıştırma Biçimi", "Büyük önbellek değerleri gzip ile saklanır", ["onbellek"]),
+            ("Kuyruk Öncelik Katmanları", "Kritik kuyruk işleri ayrı kanala yönlenir", ["kuyruk"]),
+            ("Önbellek Bölge Ayrımı", "Her kiracı önbellek önekiyle izole edilir", ["onbellek", "guvenlik"]),
+            ("Kuyruk Geri Basınç Limiti", "Kuyruk derinliği üst sınırda üreticiyi yavaşlatır", []),
         ]
-        for title, dec in topics:
+        created_ids = []
+        for title, dec, tgs in topics:
             res = vault.record_decision(
-                v, "svc-alpha", title, dec, context="önbellek kuyruk mimarisi", state_dir=s,
+                v, "svc-alpha", title, dec, context="önbellek kuyruk mimarisi", tags=tgs, state_dir=s,
             )
             self.assertEqual(res["status"], "created")
+            created_ids.append(res["path"])
         # Shared knowledge decision
-        shared_dec = vault.record_decision(
+        vault.record_decision(
             v, None, "Ortak Önbellek Standardı", "Tüm servisler ortak önbellek öneki kullanır",
-            context="önbellek standart", state_dir=s,
+            context="önbellek standart", tags=["onbellek"], state_dir=s,
         )
         # Cross-project decision in svc-beta (must NEVER leak into svc-alpha)
         beta_dec = vault.record_decision(
             v, "svc-beta", "Beta Gizli Önbellek", "Yalnız beta önbellek kuyruk detayı",
-            context="önbellek kuyruk", state_dir=s,
+            context="önbellek kuyruk", tags=["beta-ozel"], state_dir=s,
         )
 
-        # 1. With task_hint: up to 8 relevant map entries with heading pointers, no leak, no superseded
+        # 1. Without task_hint FIRST: tag-grouped topic index, no leak, no superseded, no bootstrap_hits inflation
+        idx_res = vault.bootstrap_context(v, s, project="svc-alpha", mode="map")
+        self.assertIn("Bilgi haritası (konu dizini)", idx_res["text"])
+        ti = idx_res["topic_index"]
+        self.assertIn("onbellek", [g["tag"] for g in ti["groups"]])
+        self.assertIn("kuyruk", [g["tag"] for g in ti["groups"]])
+        self.assertNotIn("beta-ozel", [g["tag"] for g in ti["groups"]])
+        self.assertGreaterEqual(ti["untagged"], 1)
+        self.assertIn("**onbellek**", idx_res["text"])
+        self.assertIn("**etiketsiz**", idx_res["text"])
+        self.assertNotIn("Beta Gizli Önbellek", idx_res["text"])
+        # Topic index must NOT inflate bootstrap_hits on individual decisions
+        conn = store.connect(s)
+        try:
+            cnt = conn.execute(
+                "SELECT COUNT(*) FROM doc_usage WHERE doc_id = ?", (created_ids[0],)
+            ).fetchone()[0]
+            self.assertEqual(cnt, 0)
+        finally:
+            conn.close()
+
+        # 2. With task_hint: up to 8 relevant map entries (title + tags + memory_read, NO body summary spoiler)
         hint_res = vault.bootstrap_context(v, s, project="svc-alpha", task_hint="önbellek kuyruk", mode="map")
         self.assertIn("Bilgi haritası (görev ipucu", hint_res["text"])
         self.assertGreaterEqual(len(hint_res["map_items"]), 6)
@@ -169,18 +192,55 @@ class BootstrapMapModeTests(IsolatedCase):
         self.assertNotIn(beta_dec["path"], hint_ids)
         self.assertNotIn(old_dec["path"], hint_ids)
         self.assertNotIn("Beta Gizli Önbellek", hint_res["text"])
+        self.assertNotIn("Redis TTL süresi on beş dakika", hint_res["text"])
+        self.assertIn("[onbellek", hint_res["text"])
         self.assertIn('memory_read("', hint_res["text"])
 
-        # 2. Without task_hint: topic index of active scope + shared knowledge, no leak, no superseded
-        idx_res = vault.bootstrap_context(v, s, project="svc-alpha", mode="map")
-        self.assertIn("Bilgi haritası (konu dizini", idx_res["text"])
-        idx_ids = [e["doc_id"] for e in idx_res["map_items"]]
-        self.assertGreaterEqual(len(idx_ids), 6)
-        self.assertLessEqual(len(idx_ids), 12)
-        self.assertIn(shared_dec["path"], idx_ids)
-        self.assertNotIn(beta_dec["path"], idx_ids)
-        self.assertNotIn(old_dec["path"], idx_ids)
-        self.assertNotIn("Beta Gizli Önbellek", idx_res["text"])
+    def test_map_mode_quote_escaping_whole_line_fit_and_truncation_hints(self):
+        v, s = self.make_vault("personal")
+        repo = self.make_repo("edge-map")
+        vault.register_project(v, "edge-map", [str(repo)], state_dir=s)
+
+        # (A) Decision with double quotes in title/heading -> JSON-escaped in memory_read example
+        q_dec = vault.record_decision(
+            v, "edge-map", 'Karar "Özel" Katman', "Çift tırnaklı başlık testi",
+            context="tırnaklı başlık arama testi", tags=["tirnak"], state_dir=s,
+        )
+        res_q = vault.bootstrap_context(v, s, project="edge-map", task_hint="tırnaklı başlık", mode="map")
+        self.assertIn(r'heading="Karar \"Özel\" Katman"', res_q["text"])
+
+        # (B) Whole-line fit: when remaining budget is too small for the full map line,
+        # never slice mid-line and do NOT increment bootstrap_hits for the dropped doc.
+        q_dec2 = vault.record_decision(
+            v, "edge-map", "Uzun Başlıklı İkinci Karar Notu " + ("Z" * 80), "İkinci karar",
+            context="benzersiz_sigmaz_sorgu", tags=["sigmaz"], state_dir=s,
+        )
+        # Measure mandatory+handoff length without hint, then choose budget leaving only ~140 chars
+        base_res = vault.bootstrap_context(v, s, project="edge-map", mode="map", budget_chars=12000)
+        base_prefix = base_res["text"].split("\n\n## Bilgi haritası")[0]
+        tight_budget = max(500, len(base_prefix) + 210)
+        tight_res = vault.bootstrap_context(
+            v, s, project="edge-map", task_hint="benzersiz_sigmaz_sorgu", mode="map", budget_chars=tight_budget,
+        )
+        # Must NOT contain a half-sliced memory_read call; must skip map cleanly and NOT count bootstrap_hits
+        self.assertIn("bütçe nedeniyle harita atlandı", tight_res["text"])
+        conn = store.connect(s)
+        try:
+            row = conn.execute("SELECT bootstrap_hits FROM doc_usage WHERE doc_id = ?", (q_dec2["path"],)).fetchone()
+            self.assertIsNone(row)
+        finally:
+            conn.close()
+
+        # (C) Tight budget truncating 25 open threads + long latest session card preserves actionable paths/headings
+        vault.finish_session(
+            v, "edge-map", "Çok uzun son oturum kartı. " * 60,
+            add_threads=[f"Açık görev maddesi numara {i} detayları" for i in range(1, 26)],
+            session_id="edge-s1", harness="claude", state_dir=s,
+        )
+        trunc_res = vault.bootstrap_context(v, s, project="edge-map", mode="map", budget_chars=800)
+        self.assertIn('memory_read("projects/edge-map/Acik-Konular.md")', trunc_res["text"])
+        self.assertIn('memory_read("projects/edge-map/Son-Oturum.md", heading="', trunc_res["text"])
+        self.assertIn("claude-edge-s1", trunc_res["text"])
 
     def test_cli_mcp_and_doctor_for_bootstrap_mode(self):
         v, s = self.make_vault("personal")
