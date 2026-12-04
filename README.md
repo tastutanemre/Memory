@@ -50,12 +50,12 @@ Aynı projede aynı anda hem bir planlama ajanı (ör. Claude) hem bir uygulama 
 
 | İlke | Uygulama Biçimi |
 |---|---|
-| **Tek Doğruluk Kaynağı = Markdown** | Tüm bilgi insan tarafından okunabilir düz `.md` dosyalarındadır. SQLite veritabanı (`index.sqlite3`) yalnızca hız için tutulan türetilmiş bir yan indekstir; silinse bile saniyeler içinde Markdown dosyalarından birebir yeniden kurulur. |
+| **Kalıcı notlar Markdown dosyalarındadır** | Kararlar, kurallar ve oturum kartları kasada okunabilir. `mem sync` arama indeksini bu dosyalardan yeniden kurabilir. SQLite içindeki yerel kullanım sayaçları yalnız o veritabanında saklanır. |
 | **Sıfır Harici Bağımlılık** | Sanal ortam (`venv`), `pip install`, Docker veya harici veritabanı sunucusu gerektirmez. Python 3.11+ kurulu her makinede doğrudan `python mem.py` ile çalışır. |
 | **Sıfır Arka Plan Servisi** | Sistem açılışına yerleşen gizli bir daemon yoktur. MCP sunucusu yalnızca IDE/asistan açıkken standart girdi/çıktı (`stdio`) üzerinden konuşur ve istemci kapandığında sonlanır. |
 | **Önce Beyaz Liste (`projects.json`)** | Proje kapsamındaki istemcilerde kayıtlı olmayan bir klasörde (`cwd`) açılan ajan kasadan tek bir karakter bile okuyamaz ve kasaya hiçbir şey yazamaz (`status: unregistered_workspace`). *(Yalnızca `--vault-scope` ile bağlanan masaüstü sohbet istemcileri tüm kasayı kapsayacak şekilde yapılandırılır.)* |
 | **Varsayılan Açık Sır Kalkanı (DLP)** | API anahtarları, JWT'ler, özel anahtarlar (`PEM`/`PGP`), veritabanı bağlantı dizeleri, TCKN ve IBAN verileri diske inmeden önce yakalanır (`work` profilinde yazma reddedilir, `personal` profilinde maskelenir). |
-| **Kasa ve Durum İzolasyonu** | İndeks (`index.sqlite3`), kilit (`writer.lock`) ve otomatik yedekler (`backups/`) her zaman Markdown kasasının **dışında** tutulur; Git veya Obsidian senkronizasyonunu kirletmez. |
+| **Kasa ve Durum İzolasyonu** | Durum dizini (`state_dir`) arama indeksini ve kullanım sayaçlarını (`index.sqlite3`), yazar kilidini (`writer.lock`), oturum yazım günlüğünü (`writelog.jsonl`) ve otomatik yedekleri (`backups/`) kasanın dışında tutar. |
 
 ---
 
@@ -80,7 +80,7 @@ flowchart LR
 
     subgraph Storage["Yerel Disk"]
         VAULT["Markdown Kasası (vault_root)\nCore · Kurallar · ADR · Devir"]
-        STATE["Durum Dizini (state_dir)\nindex.sqlite3 · writer.lock · backups/"]
+        STATE["Durum Dizini (state_dir)\nindex.sqlite3 · writer.lock · writelog.jsonl · backups/"]
     end
 
     subgraph Optional["Opsiyonel Yan Paket (src/mem_advisor/)"]
@@ -119,7 +119,7 @@ Standart tam metin arama motorları Türkçe sondan eklemeli kelimelerde başar�
 
 ### 3.4. `bootstrap` Bağlam Bütçesi ve Taban Pay Algoritması (`vault.py`)
 `memory_bootstrap` çağrıldığında ajanın bağlam penceresini şişirmeden en kritik bilgileri sırasıyla birleştirir:
-1. **Zorunlu Katman (Asla Kırpılmaz):** `Core.md` + proje/oturum etiketlerine ve `harness:<ad>` rol etiketlerine göre filtrelenmiş `Kurallar.md` + `projects/<slug>/Kurallar.md`. Proje kurallarındaki normal konu etiketleri yalnız `tags` açıkça verildiğinde filtrelenir (mevcut proje kuralları sessizce gizlenmez); `harness:<ad>` etiketli kurallar ise başka istemcilere otomatik gizlenir. Eşleşmeyen etiketli kurallar tam metin yerine tek satırlık bir bilgi notuna indirilir.
+1. **Zorunlu kurallar** her zaman `Core.md` içeriğiyle birlikte gelir. `Kurallar.md` ve `projects/<slug>/Kurallar.md` içindeki istemci etiketleri hem araç ailesini hem tam istemci adını destekler. Örneğin `harness-claude` Claude Code ve Claude Desktop ile, `harness-claude-desktop` yalnız Claude Desktop ile eşleşir. Proje kuralları konuya göre ancak çağrıda açıkça `tags` verildiğinde süzülür.
 2. **Garantili Devir Katmanı (`Açık konular` → `Son oturum`):** Oturum devri, arama ipucundan daha kritiktir. `Açık konular` bölümü üstte yer aldığında `Son oturum` kartlarındaki tekrarlanan `**Açık konular:**` blokları yalnızca bootstrap çıktısından elenir (diskteki `Son-Oturum.md` korunur). Hedef karakter bütçesi şu öncelik sırasıyla çözülür: çağrıdaki `budget_chars` → projedeki `bootstrap_budget_chars` (`projects.json` / `mem project add --budget`) → kasadaki `bootstrap_budget_chars` (`.mem-vault.json` içine `"bootstrap_budget_chars": 16000` eklenerek ayarlanır) → varsayılan `12000`. Zorunlu kurallar bu sınırı doldursa veya aşsa bile `Açık konular` ve `Son oturum` bölümlerinin her birine **en az 1.200 karakter kaynak içerik taban payı** garanti edilir ve bütçe aşımı varsa çıktıya açık bir uyarı notu düşülür.
 3. **Görev İpucu Katmanı (`İlgili notlar` / `Bilgi haritası`):** Varsayılan `full` modunda `task_hint` verilmişse makbuzlar dışlanarak (`decision`, `rule`, `knowledge`, `note`, `overview`) en ilgili 4 not kalan bütçeye sığdığı ölçüde eklenir. İsteğe bağlı `map` modu (çağrıda `mode="map"`, projede `mem project add --bootstrap-mode map` veya `.mem-vault.json` içinde `"bootstrap_mode": "map"`) zorunlu kurallara dokunmaz; son oturumun en son kartını tam tutup eski kartları ve uzun serbest açık-konu notlarını tek satırlık işaretçiye indirger ve altına mevcut veriden otomatik üretilen bilgi haritasını (görev ipucu varsa başlık + etiketler + `memory_read` hedefinden oluşan en fazla 8 satır; görev ipucu yoksa etiketlere göre gruplanmış kapsam konu dizini) ekler.
 
@@ -167,6 +167,7 @@ Herhangi bir kodlama ajanına (`Devin Desktop`, `Claude Code`, `Codex`, `Antigra
      python mem.py doctor
      ```
      *(Varsayılan dışındaki bir profili güncelliyorsan hem `setup` hem `doctor` komutuna aynı `--profile <ad>` değerini geçir.)*
+   - Güncellemeden sonra açık bir istemcide yeni bir `memory_*` aracı görünmüyorsa o istemcinin MCP bağlantısını yeniden başlat.
 3. **Sıfırdan İlk Kurulum:**
    - Repo henüz diskte yoksa uygun bir araç dizinine klonla (kasayı asla repo içine kurma).
    - **Tahmin etme, sor:** Kullanıcının cümlesinde açıkça belirtilmemişse hangi profili (`work` [`dlp: block`] veya `personal` [`dlp: redact`]) ve algılanan kurulu istemcilerden hangilerini bağlamak istediğini sor (`python mem.py setup --profile <work|personal> --dry-run` çıktısındaki `unconnected_detected` listesini göster).
@@ -269,7 +270,9 @@ python mem.py connect devin --profile personal
 python mem.py doctor --profile personal
 ```
 
-`doctor` komutu; Python sürümünü, SQLite FTS5 desteğini, kasa dizinini, `.mem-vault.json` ve DLP kalkanını, `state_dir` izolasyonunu, yazar kilidini, FTS5 indeks bütünlüğünü, kayıtlı proje köklerinin varlığını, proje bazında yapılandırılmış **bootstrap zorunlu kural bütçesini**, **makbuz yükünü** (`compact` adayı), **bayat açık konuları** (14+ gün güncellenmeyen) ve `state_dir` içindeki kasa dışı **30 günlük kullanım sayacını** (`search` / `bootstrap` / `read` isabetleri; düşük okunma tek başına silme gerekçesi değildir) tek seferde denetler.
+`doctor` Python ve SQLite FTS5 kurulumunu, kasa ile durum dizininin ayrılığını, DLP ayarını, yazar kilidini, indeks bütünlüğünü ve kayıtlı proje köklerini denetler. Ayrıca proje başına zorunlu kural bütçesini, sıkıştırılabilecek makbuzları ve 14 gündür güncellenmeyen açık konuları gösterir.
+
+Kullanım özeti, son 30 günde kaç etkin notun arama sonucunda döndüğünü, bağlamda gösterildiğini veya doğrudan okunduğunu bildirir. Kasa dışındaki SQLite tablosunda bunlar sırasıyla `search_hits`, `bootstrap_hits` ve `read_hits` olarak izlenir. Düşük kullanım tek başına bir notu silmek için gerekçe oluşturmaz.
 
 ---
 
@@ -286,13 +289,13 @@ sequenceDiagram
     User->>Agent: Yeni görev verir ("Sipariş iptal akışını ekle")
     Agent->>Mem: 1. memory_bootstrap(cwd, task_hint="sipariş iptal")
     Mem-->>Agent: Core + Etiketli Kurallar + Açık Konular + Son Oturum + İlgili ADR'ler
-    Agent->>Mem: 2. memory_search(query="iptal iade stok", cwd)
+    Agent->>Mem: 2. memory_search(cwd, query="iptal iade stok")
     Mem-->>Agent: Önceki ilgili kararlar ve bilgi notları
     User->>Agent: "İptalde stok düşümünü senkron değil olay kuyruğuyla yapalım"
-    Agent->>Mem: 3. memory_decide(title=..., decision=..., rationale=..., cwd)
+    Agent->>Mem: 3. memory_decide(cwd, title=..., decision=..., session_id="iade-01")
     User->>Agent: "Düzeltme: Servisler arası HTTP çağrısında timeout her zaman 3 sn olsun"
-    Agent->>Mem: 4. memory_rule(rule=..., reason=..., tags=["python"], cwd)
-    Agent->>Mem: 5. memory_finish(summary=..., open_threads=[...], close_threads=[...], session_id=...)
+    Agent->>Mem: 4. memory_rule(cwd, rule=..., reason=..., tags=["python"], session_id="iade-01")
+    Agent->>Mem: 5. memory_finish(cwd, summary=..., add_threads=["Yük testi"], close_threads=[...], session_id="iade-01")
     Mem-->>Agent: Makbuz + Son-Oturum kartı + Acik-Konular güncellendi
 ```
 
@@ -305,22 +308,29 @@ sequenceDiagram
 
 ## 6. MCP Araçları ve Prompt'lar (Tam Referans)
 
-Tüm araçlar kapsam doğrulaması için `cwd` (aktif çalışma alanı yolu) ve isteğe bağlı `project` (proje slug doğrulaması) parametrelerini kabul eder.
+Her proje çağrısında etkin çalışma alanının yolunu `cwd` ile gönderin. İsteğe bağlı `project`, bu yoldan bulunan proje kimliğini doğrular. Aynı oturumdaki `memory_decide`, `memory_rule`, `memory_patch` ve `memory_finish` çağrılarına aynı `session_id` değerini verin. Böylece yazım dökümü, makbuz ve devir kartı aynı oturuma bağlanır. Kimliği belirtmezseniz MCP sunucusu süreç içinde bir kimlik üretir ve açık kimlik verilmeden yapılan başarılı `memory_finish` çağrısından sonra yenisini kullanır.
 
 ### `memory_bootstrap`
+
 Oturum başında bağlamı yükler.
-- **Parametreler:** `cwd` *(zorunlu, `--vault-scope` hariç)*, `task_hint` *(string)*, `tags` *(string listesi — proje kuralı konu etiketlerini filtrelemek için isteğe bağlı)*, `harness` *(string — `harness:*` kural filtresi için; sunucuda `--harness` yapılandırılmışsa sunucu kimliği önceliklidir)*, `budget_chars` *(int, `500..50000`, varsayılan: proje `bootstrap_budget_chars` → kasa `bootstrap_budget_chars` → `12000`)*, `mode` *(`"full"` veya `"map"`, varsayılan: proje `bootstrap_mode` → kasa `bootstrap_mode` → `"full"`)*, `project` *(string)*.
+
+- `cwd` etkin çalışma alanını belirtir. `task_hint` görev metnini, `tags` proje kuralı konu etiketlerini ve `harness` istemciyi belirtir. Sunucu `--harness` ile başlatıldıysa bu kimlik önceliklidir. `project` ile proje doğrulanabilir.
+- `budget_chars` 500–50000 arası bir hedef bütçedir. `mode`, `full` veya `map` olabilir. Her iki seçimde de öncelik sırası çağrı, proje ayarı ve kasa ayarıdır. Hiçbiri verilmezse 12000 karakter ve `full` kullanılır.
 - **Davranış:** Zorunlu kurallar asla kesilmez; `Açık konular` ve `Son oturum` bölümleri her biri en az `1200` karakter taban pay alır (bu nedenle zorunlu kurallar büyükse toplam metin `budget_chars` değerini ~`2400+` karakter aşabilir). Kayıtsız dizinde `status: unregistered_workspace` döner.
 
 ### `memory_search`
+
 Türkçe kök/ek duyarlı FTS5 BM25 + `[[WikiLink]]` graf yakınlığıyla arama yapar.
-- **Parametreler:** `query` *(zorunlu)*, `cwd`, `limit` *(int, `1..30`, varsayılan `8`)*, `include_superseded` *(bool, varsayılan `false`)*, `include_archived` *(bool, varsayılan `false`)*, `project`.
+
+- `query` ile metin arayın veya yalnız `tags` ile not listeleyin. İkisini birlikte verdiğinizde sonuçlar istenen etiketlerin tamamını taşır. Örneğin `memory_search(cwd=..., tags=["python", "api"])` iki etiketi de taşıyan notları getirir. Her sonuçta `doc_id`, `heading_path` ve tam dosyanın `sha256` değeri bulunur.
+- Diğer parametreler `limit` (1–30, varsayılan 8), `include_superseded`, `include_archived` (ikisi de varsayılan olarak kapalı) ve `project`tir.
 - **Davranış:** Proje kapsamında arama yapılırken başka projelerin notları ve projesiz (`project: null`) ham makbuzlar sonuçlara sızmaz; ortak `knowledge/` notları dahil edilir. `include_archived=true` ile proje kapsamında projenin arşivlenmiş notları (ör. `compact` ile sıkıştırılmış makbuzlar) ve `archive/YYYY-MM.md` içinde yalnız o projenin işaretli bölümleri (`<!-- proje: <slug> -->`, `<!-- kurallar: projects/<slug>/Kurallar.md -->`) gelir; başka projelerin ve genel kuralların arşiv bölümleri gelmez. Arşiv notunun tamamı yine yalnız kasa kapsamında `memory_read` ile okunabilir.
 
 ### `memory_search_miss`
-Arama beklenen notu kaçırdığında `(query, expected)` çiftini kasada `projects/<slug>/olcum/kacan-aramalar.jsonl` (kasa kapsamında `olcum/kacan-aramalar.jsonl`) dosyasına kaydeder; `.md` olmadığı için FTS5 indeksini kirletmez ama kasa yedeğine girer.
-- **Parametreler:** `query` *(zorunlu)*, `expected` *(zorunlu — beklenen notun kasa içi yolu)*, `note` *(isteğe bağlı)*, `cwd`, `project`.
-- **Davranış:** `expected` proje kapsamı dışındaysa veya yoksa reddedilir; `query`/`note` DLP kalkanından geçer; mükerrer çiftler tekrar yazılmaz. CLI karşılıkları: `mem miss` ve `mem eval [--project ...] [--holdout <json>] [--strict]`. Holdout JSON satırları isteğe bağlı kalite iddiaları taşıyabilir: `forbidden`/`yasak` (başka proje, `superseded`, arşiv veya `untrusted` belge görünür sonuçlarda hiç dönmemeli), `canary`/`kanarya` (arama yanıtında `canary_leaks`, dönen belgenin tam gövdesinde `canary_in_returned_doc` olarak ölçülür) ve `expect_empty`/`bos_bekle` (cevaplanamaz soru boş dönmeli). `--strict` ihlal, kaçan, 0 geçerli satır veya tanınmayan alan adı varsa sıfır dışı çıkış kodu döndürür. Kendi kasanıza veri eklemeden sabit sentetik kalite paketini tekrarlamak için: `python -m unittest discover -s tests -p "test_eval_quality_suite.py" -v`.
+
+Arama beklenen notu kaçırdığında `cwd`, `query` ve `expected` ile çağırın. `expected`, kapsamdan erişilebilen mevcut notun kasa içi yoludur. İsteğe bağlı `note` ve sorgu DLP denetiminden geçer. Aynı sorgu ve hedef çifti bir kez kaydedilir. Kayıt dosyası projede `projects/<slug>/olcum/kacan-aramalar.jsonl`, kasa kapsamında `olcum/kacan-aramalar.jsonl` yolundadır ve kasa yedeğine girer.
+
+CLI'da `miss` kaçan aramaları kaydeder veya listeler. `eval` bunları ve isteğe bağlı ayrı soru setini ölçer. Her test vakasında `expected` ilk üçte bulunması gereken notu, `forbidden` (`yasak`) sonuçlarda görünmemesi gereken yolları, `expect_empty` (`bos_bekle`) boş sonuç beklentisini belirtir. `canary` (`kanarya`) ile verilen dizeler hem görünen yanıtta (`canary_leaks`) hem dönen belgelerin tam metninde (`canary_in_returned_doc`) aranır. §7'de çalıştırılabilir bir örnek ve `--strict` çıkış kodları bulunur.
 
 ### `memory_read`
 Belirtilen notun tam içeriğini (veya isteğe bağlı `heading` / `start_line`–`end_line` ile yalnızca ilgili bölüm/satır aralığını), ayrıştırılmış frontmatter bilgisini ve güncel tam dosya `sha256` özetini döndürür.
@@ -329,7 +339,7 @@ Belirtilen notun tam içeriğini (veya isteğe bağlı `heading` / `start_line`�
 
 ### `memory_decide`
 Mimari veya ürün kararını `projects/<slug>/kararlar/YYYY-MM-DD-<baslik>.md` (veya `shared=true` ise `knowledge/kararlar/`) altına ADR olarak yazar ve proje merkez dosyasındaki `[[WikiLink]]` indeksini günceller.
-- **Parametreler:** `title` *(zorunlu)*, `decision` *(zorunlu)*, `cwd`, `context`, `alternatives`, `rationale`, `supersedes` *(string listesi — eski ADR yolları veya dosya adları)*, `sources` *(string listesi)*, `tags` *(string listesi)*, `shared` *(bool)*, `force` *(bool)*.
+- **Parametreler:** `title` *(zorunlu)*, `decision` *(zorunlu)*, `cwd`, `context`, `alternatives`, `rationale`, `supersedes` *(string listesi — eski ADR yolları veya dosya adları)*, `sources` *(string listesi)*, `tags` *(string listesi)*, `shared` *(bool)*, `force` *(bool)*, `session_id`, `harness`.
 - **Uyarı Kapıları:**
   - Benzer aktif bir karar zaten varsa yazmaz ve `status: "duplicate_warning"` döndürür.
   - Opsiyonel danışman açıksa ve karar önceki bir ADR ile çelişiyor veya henüz kesinleşmemiş ("belki/düşünüyoruz") görünüyorsa `status: "advisor_warning"` döndürür.
@@ -337,12 +347,12 @@ Mimari veya ürün kararını `projects/<slug>/kararlar/YYYY-MM-DD-<baslik>.md` 
 
 ### `memory_rule`
 Kullanıcı düzeltmesinden çıkan kalıcı kuralları ekler, günceller veya kaldırır.
-- **Parametreler:** `rule` *(zorunlu)*, `cwd`, `reason` *(gerekçe)*, `scope` *(`'global'` veya proje slug'ı)*, `tags` *(string listesi — ör. `["android", "gradle"]`)*, `supersedes` *(değiştirilecek eski kural metni)*, `remove` *(bool — `true` ise eşleşen kuralı kaldırır)*.
+- **Parametreler:** `rule` *(zorunlu)*, `cwd`, `reason` *(gerekçe)*, `scope` *(`'global'` veya proje slug'ı)*, `tags` *(string listesi — ör. `["android", "gradle"]`)*, `supersedes` *(değiştirilecek eski kural metni)*, `remove` *(bool — `true` ise eşleşen kuralı kaldırır)*, `session_id`, `harness`.
 - **Davranış:** Mükerrer kuralları engeller (`status: "duplicate"`). `supersedes` veya `remove=true` kullanıldığında eski kural silinmeden önce kayıpsız ve idempotent biçimde `archive/YYYY-MM.md` dosyasına arşivlenir; böylece `Kurallar.md` şişmez.
 
 ### `memory_patch`
 Mevcut bir notu `sha256` iyimser kilidiyle cerrahi olarak günceller.
-- **Parametreler:** `path` *(zorunlu)*, `expected_sha256` *(zorunlu)*, `edits` *(zorunlu, `[{"old": "...", "new": "..."}]`)*, `cwd`, `project`.
+- **Parametreler:** `path` *(zorunlu)*, `expected_sha256` *(zorunlu)*, `edits` *(zorunlu, `[{"old": "...", "new": "..."}]`)*, `cwd`, `project`, `session_id`, `harness`.
 - **Davranış:** Dosya başka bir ajan tarafından değiştirilmişse `ConcurrencyConflictError` döner. Her `old` metni dosyada tam olarak **1 kez** geçmelidir.
 
 ### `memory_finish`
@@ -356,7 +366,7 @@ Bir oturumun hangi notları değiştirdiğini ve geri alma önizlemesini dosyala
 - **`memory_session_undo`:** `cwd`, `session_id` *(zorunlu)*, isteğe bağlı `harness`, `project`. Yalnız geri alma planı üretir (`applied: false`), hiçbir dosyaya dokunmaz.
 
 ### `memory_audit` (İsteğe Bağlı, Salt Okunur)
-Yalnız kullanıcı istediğinde hafızadaki kırık bağlantıları (`[[WikiLink]]` ve yerel Markdown bağlantıları; kod blokları hariç) ve aynı iş/PR kimliği için sonradan gelmiş tamamlanma kanıtlarını (`eskimiş` / `doğrulanamadı`) denetler. Hiçbir dosyaya yazmaz.
+Kullanıcı istediğinde kırık `[[WikiLink]]` ve yerel Markdown bağlantılarını raporlar. Açık bir iş veya PR için aynı kimlikle daha sonraki bir tamamlanma kaydı bulursa maddeyi `eskimiş adayı` olarak işaretler. Yeterli yerel kanıt bulamadığı maddeleri `doğrulanamadı` olarak listeler. Kullanıcı kanıtı inceleyip kapatmayı onayladığında `memory_finish` çağrısında `close_threads` verin.
 
 ### Hazır MCP Prompt'ları
 `prompts/list` ve `prompts/get` destekleyen istemcilerde (ör. Devin `/mcp__mem__*`, Claude):
@@ -368,52 +378,72 @@ Yalnız kullanıcı istediğinde hafızadaki kırık bağlantıları (`[[WikiLin
 
 ## 7. Komut Satırı (CLI) Tam Referansı
 
-Tüm alt komutlar `--profile <ad>`, `--vault <yol>` ve makine okunur çıktı için `--json` bayraklarını destekler:
+Komutu `mem.py` dosyasının bulunduğu dizinden çalıştırın. Örneklerdeki `/dev/repos/order-service` yolunu kendi proje kökünüzle değiştirin. Kasa seçmek için alt komuttan sonra `--profile <ad>` veya `--vault <yol>` verin. Yapılandırılmış çıktı sunan komutlarda `--json` kullanabilirsiniz.
 
 ```bash
-# Kasa ve profil yönetimi
-python mem.py init --profile personal --vault ~/MemVault/personal [--dlp redact|block] [--advisor off|gemini]
+# Kasa, profil ve proje kaydı
+python mem.py init --profile personal --vault ~/MemVault/personal
 python mem.py profiles
+python mem.py project add order-service --root /dev/repos/order-service --name "Order Service" --description "Sipariş ve stok mikroservisi" --tag python --budget 12000 --bootstrap-mode full
+python mem.py project list
 python mem.py doctor --profile personal
 
-# Proje beyaz listesi
-python mem.py project add order-service --root /dev/order-service --name "Order Service" --tag python
-python mem.py project list
+# Karar, kural ve yazım günlüğü için ortak oturum kimliği
+python mem.py decide --cwd /dev/repos/order-service --title "Önbellek katmanı" --decision "Redis kullanılacak" --tag python --tag performans --session oturum-01
+python mem.py rule "Şema değişikliğine geri alma adımını ekle" --cwd /dev/repos/order-service --reason "Sürüm geçişini geri alabilmek için" --session oturum-01
 
-# Bağlam, arama ve okuma
-python mem.py bootstrap --cwd /dev/order-service --task "ödeme iadesi" --budget 12000
-python mem.py search --cwd /dev/order-service "önbellek kararları" --limit 10 [--include-superseded] [--include-archived]
-python mem.py read --cwd /dev/order-service projects/order-service/Order-Service.md
+# Çağrıya özel bilgi haritası, metin araması ve yalnız etiketle arama
+python mem.py bootstrap --cwd /dev/repos/order-service --task "Önbellek katmanı" --mode map
+python mem.py search --cwd /dev/repos/order-service "önbellek kararları" --limit 10
+python mem.py search --cwd /dev/repos/order-service --tag python --tag performans --json
 
-# Karar (ADR), kural ve yama yazma
-python mem.py decide --cwd /dev/order-service --title "Önbellek katmanı" --decision "Redis kullanılacak" --rationale "Düşük gecikme"
-python mem.py decide --cwd /dev/order-service --shared --title "API sürümleme" --decision "Tüm servisler /v1/ öneki kullanır"
-python mem.py rule "Her şema değişikliği geri alınabilir migrasyon içermeli" --scope global --reason "Canlı güvenlik" --tag python
-python mem.py rule "Tüm API uçları şema doğrulaması kullanmalı" --scope global --supersedes "Her şema değişikliği geri alınabilir migrasyon içermeli"
-python mem.py rule "Eski geçici kural" --scope global --remove
-python mem.py patch projects/order-service/Order-Service.md --cwd /dev/order-service --sha256 <mevcut_sha256> --old "eski" --new "yeni"
+# Proje merkezini başlık veya satır aralığıyla okuma
+python mem.py read --cwd /dev/repos/order-service "projects/order-service/Order Service.md" --heading "Bağlantılar"
+python mem.py read --cwd /dev/repos/order-service "projects/order-service/Order Service.md" --start-line 1 --end-line 5
+# <sha256> yerine read --json çıktısındaki güncel dosya özetini yazın.
+python mem.py patch --cwd /dev/repos/order-service "projects/order-service/Order Service.md" --sha256 "<sha256>" --old "Sipariş ve stok mikroservisi" --new "Sipariş, stok ve iade mikroservisi" --session oturum-01
 
-# Oturum kapatma, yazım dökümü ve bakım
-python mem.py finish --cwd /dev/order-service --summary "İade akışı tamamlandı" --thread "Yük testi yapılacak" --close-thread t:a1b2c3 --session oturum-01 --harness cli
-python mem.py session-writes --cwd /dev/order-service [--session oturum-01] [--harness cli]
-python mem.py session-undo --cwd /dev/order-service --session oturum-01 [--harness cli]
-python mem.py audit --cwd /dev/order-service
-python mem.py compact --profile personal --days 14 [--project order-service] [--dry-run]
+# Yeni iş ekleme, oturumdaki değişiklikleri inceleme ve geri alma önizlemesi
+python mem.py finish --cwd /dev/repos/order-service --summary "Önbellek kararı kaydedildi" --add-thread "Yük testi yapılacak" --session oturum-01
+python mem.py session-writes --cwd /dev/repos/order-service --session oturum-01
+python mem.py session-undo --cwd /dev/repos/order-service --session oturum-01
+# Sonraki oturumda tamamlanan işi tam metniyle veya t:<id> ile kapatın.
+python mem.py finish --cwd /dev/repos/order-service --summary "Yük testi tamamlandı" --close-thread "Yük testi yapılacak" --session oturum-02
+
+# Kaçan aramayı kaydetme, listeleme ve ayrı bir soru setiyle ölçme
+python mem.py miss --cwd /dev/repos/order-service --query "depo hareketleri" --expected "projects/order-service/Order Service.md"
+python mem.py miss --cwd /dev/repos/order-service --list
+python mem.py eval --cwd /dev/repos/order-service --holdout holdout.json --strict
+
+# Bakım ve isteğe bağlı denetimler
+python mem.py audit --cwd /dev/repos/order-service
+python mem.py compact --profile personal --project order-service --days 14 --dry-run
 python mem.py sync --profile personal
+python mem.py advisor status --profile personal
 
-# Araç bağlama, tek komut kurulum/güncelleme, eski kasa aktarımı ve MCP sunucusu
-python mem.py setup --profile personal [--vault ~/MemVault/personal] [--dlp redact|block] [--project order-service=/dev/order-service] [--harness claude] [--all-harnesses] [--no-skill] [--dry-run]
-python mem.py connect <claude|claude-desktop|codex|antigravity|devin> --profile personal [--advisor off|gemini] [--with-skill] [--dry-run] [--uninstall]
-python mem.py import-v3 /eski/kasa/yolu --profile personal [--dry-run]
-python mem.py mcp --profile personal --harness claude [--vault-scope] [--advisor off|gemini]
+# Kurulumu, istemci bağlantısını ve eski kasa aktarımını önizleme (§4)
+python mem.py setup --profile personal --dry-run
+python mem.py connect claude --profile personal --with-skill --dry-run
+python mem.py import-v3 /eski/kasa/yolu --profile personal --dry-run
+
+# MCP istemcisinin stdio ile başlattığı sunucu
+python mem.py mcp --profile personal --harness claude
 ```
+
+Ölçüm örneği için aşağıdaki içeriği `holdout.json` olarak kaydedin. Beklenen yol kasaya göre yazılır. `eval` ayrı bir soru seti verilmezse yalnız kaydedilmiş kaçan aramaları değerlendirir.
+
+```json
+{"cases": [{"query": "Order Service genel bakış", "expected": "projects/order-service/Order Service.md"}]}
+```
+
+Tüm seçenekleri görmek için ilgili komuta `--help` ekleyin. `search --include-archived` arşivlenmiş notları, `--include-superseded` yerini daha yeni bir karara bırakmış notları aramaya katar. `decide --shared` ortak karar yazar. `rule --supersedes` veya `--remove` eski kuralı arşivler. `session-writes` oturum belirtilmezse son oturumları listeler. `session-undo` salt okunur bir plan döndürür (`applied: false`).
 
 ### CLI Çıkış Kodları (Exit Codes)
 
 | Kod | Anlamı |
 |---|---|
 | `0` | İşlem başarılı |
-| `1` | `doctor` sağlık denetiminde `FAIL` bulgusu var |
+| `1` | `doctor` bir `FAIL` bulgusu verdi. `eval --strict` ayrı soru setinde başarısız veya geçersiz vaka buldu ya da hiçbir geçerli vaka bulamadı. Ayrı set verilmediyse en az bir kayıtlı aramanın hedefi hâlâ ilk üç sonucun dışında. |
 | `2` | Kullanım, doğrulama, yol güvenliği (`PathTraversalError`) veya kilit zaman aşımı hatası |
 | `3` | DLP engeli (`DLPBlockedError` — `block` modunda hassas veri yakalandı) |
 | `4` | Eşzamanlı değişiklik çakışması (`ConcurrencyConflictError` — `sha256` uyuşmazlığı) |
@@ -485,8 +515,10 @@ python mem.py advisor status --profile personal
 │       ├── Kurallar.md            # Projeye özel kurallar
 │       ├── Acik-Konular.md        # Serbest notlar + ajan sahipli (- [ ]) açık konular
 │       ├── Son-Oturum.md          # Son 3–5 oturumun devir kartları
+│       ├── olcum/kacan-aramalar.jsonl  # Proje kapsamında kaydedilen kaçan aramalar
 │       └── kararlar/              # YYYY-MM-DD-baslik.md (ADR kayıtları)
 ├── knowledge/                     # Projeler arası ortak bilgi ve shared ADR'ler
+├── olcum/kacan-aramalar.jsonl      # Kasa kapsamında kaydedilen kaçan aramalar
 ├── receipts/                      # YYYY-MM/<hash>.md oturum makbuzları ve *-ozet.md özetleri
 └── archive/                       # YYYY-MM.md aylık arşiv (eski kartlar, kapanan konular, eski kurallar)
 ```
@@ -520,8 +552,9 @@ gh repo create kullanici/mem-vault-private --private --source . --remote origin 
 
 | Değişken / Dizin | Varsayılan Değer | Açıklama |
 |---|---|---|
-| `MEM_HOME` | Windows: `%LOCALAPPDATA%\mem-engine`<br>macOS/Linux: `~/.local/share/mem-engine` | `profiles.json`, `advisor.json`, SQLite indeks (`state/<profil>/index.sqlite3`), `writer.lock` ve `.bak` yedeklerinin tutulduğu kasa dışı dizin. |
+| `MEM_HOME` | Windows: `%LOCALAPPDATA%\mem-engine`<br>macOS/Linux: `~/.local/share/mem-engine` | Profil kayıtlarını ve danışman ayarlarını içerir. Profilin varsayılan durum dizini `state/<profil>/` altında `index.sqlite3`, `writer.lock`, 30 günlük `writelog.jsonl` ve `backups/` bulunur. |
 | `MEM_PROFILE` | Kayıtlı varsayılan profil | `--profile` bayrağı verilmediğinde seçilecek profil adı. |
+| `MEM_SESSION_ID` | *(tanımsız)* | CLI'da `decide`, `rule`, `patch` ve `finish` için oturum kimliği sağlar. Komutta verilen `--session` önceliklidir. Belirli bir oturumun yazım dökümü veya geri alma önizlemesi için `--session` değerini ayrıca verin. |
 | `MEM_ADVISOR` | *(tanımsız)* | `gemini` veya `off` (`work` ve `dlp_mode=block` kasalarda güvenlik gereği yok sayılır). |
 | `MEM_GEMINI_API_KEY` | *(tanımsız)* | Opsiyonel danışman için en yüksek öncelikli API anahtarı (`MEM_GEMINI_API_KEY` → `GEMINI_API_KEY` → `GOOGLE_API_KEY` → `MEM_HOME/advisor.json` sırasıyla aranır). |
 | `MEM_ADVISOR_DEBUG` | `0` | `1` yapıldığında danışman ağ hatalarında gizli veri içermeyen tek satır `stderr` tanı mesajı yazar. |
@@ -532,7 +565,7 @@ gh repo create kullanici/mem-vault-private --private --source . --remote origin 
 
 ### Bilinen Mimari Sınırlar
 - **Aynı `harness` Altında Eşzamanlı İki Pencere:** `Acik-Konular.md` sahipliği istemci türü (`claude`, `antigravity`, `codex`, `devin`) düzeyindedir. Farklı araçlar birbirinin maddesini asla ezmez; ancak **aynı projede, aynı anda iki ayrı `claude` penceresi** paralel çalışıp ikisi de `open_threads` gönderirse aynı `h:claude` sahipliğini paylaştıkları için son biten pencere diğerinin listesinde olmayan `h:claude` maddesini arşive kaldırabilir. Bunu önlemek için `open_threads` yerine `add_threads` + `close_threads` kullanın (CLI: `--add-thread`, `--close-thread`).
-- **`session_id` Uzunluğu:** Tekrarlanan `<harness>-` önekleri temizlendikten sonra `session_id` en fazla **24 karaktere** kırpılır; aynı proje ve araç altındaki farklı oturumların ilk 24 karakter içinde benzersiz olması gerekir.
+- **Oturum kimliği.** Makbuz, devir kartı ve yazım günlüğü aynı `session_tag` değerini kullanır. Araç adı tek önek olacak biçimde normalleştirilir ve kimliğin tamamı korunur. Örneğin aynı araç altında ilk 24 karakteri aynı, son ekleri farklı iki kimlik ayrı oturumlarda kalır.
 - **`bootstrap` Bütçe Esnemesi:** Zorunlu kurallar kesilmediği ve `Açık konular` + `Son oturum` bölümlerine 1.200'er karakter taban pay korunduğu için zorunlu kurallar büyüdüğünde çıktı `budget_chars` değerini ~`2.400+` karakter aşabilir.
 
 ### Sık Karşılaşılan Sorunlar ve Çözümleri
@@ -556,6 +589,8 @@ Birim testleri, çoklu iş parçacığı/süreç eşzamanlılık testleri, gerç
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+Arama kalitesini tek başına denemek için `python -m unittest discover -s tests -p "test_eval_quality_suite.py" -v` çalıştırın. Sentetik kasa üzerinde beklenen not, yasak sonuç, kanarya ve boş cevap kontrollerini sınar. GitHub Actions tüm test paketini Ubuntu ve Windows üzerinde Python 3.11, 3.12 ve 3.13 ile çalıştırır.
 
 ---
 
